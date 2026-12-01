@@ -11,6 +11,8 @@ enum OverridesArea {
     struct GroupParams: Codable, Sendable { var group: OverrideGroup }
     /// `group` absent: the rule leaves its group.
     struct SetGroupParams: Codable, Sendable { var id: UUID; var group: UUID? }
+    /// `parent` absent: the group goes to the top level.
+    struct SetParentParams: Codable, Sendable { var id: UUID; var parent: UUID? }
     struct FromTransactionParams: Codable, Sendable {
         /// The capture, and the transaction in it.
         var id: UUID
@@ -75,17 +77,23 @@ enum OverridesArea {
                    takes: .object(["id": .uuid, "offset": .integer]), returns: .empty) { p, _ in
             await engine.move(p.id, by: p.offset); return RPCEmpty()
         }
-        r.register("overrides.saveGroup", "Adds a group at the end, or replaces one (by id).", params: GroupParams.self,
+        r.register("overrides.saveGroup", "Adds a group at the end of its parent's groups, or replaces one (by id; its parent stays).", params: GroupParams.self,
                    takes: .object(["group": .overrideGroup]), returns: .empty) { p, _ in
             await engine.saveGroup(p.group); return RPCEmpty()
         }
-        r.register("overrides.removeGroup", "Deletes a group. Its rules stay, in no group.", params: IDParams.self,
+        r.register("overrides.removeGroup", "Deletes a group, the groups inside it, and all their rules.", params: IDParams.self,
                    takes: .object(["id": .uuid]), returns: .empty) { p, _ in
             await engine.removeGroup(p.id); return RPCEmpty()
         }
-        r.register("overrides.moveGroup", "Moves a group, and its rules' precedence, by an offset.", params: MoveParams.self,
+        r.register("overrides.moveGroup", "Moves a group among the groups with its parent, and its rules' precedence, by an offset.", params: MoveParams.self,
                    takes: .object(["id": .uuid, "offset": .integer]), returns: .empty) { p, _ in
             await engine.moveGroup(p.id, by: p.offset); return RPCEmpty()
+        }
+        r.register("overrides.setGroupParent",
+                   "Puts a group at the end of another group; without parent, at the top level. Not into itself or a group inside it.",
+                   params: SetParentParams.self,
+                   takes: .object(["id": .uuid], optional: ["parent": .uuid]), returns: .empty) { p, _ in
+            await engine.setGroupParent(p.parent, for: p.id); return RPCEmpty()
         }
         r.register("overrides.setGroup", "Puts a rule at the end of a group; without group, in no group.",
                    params: SetGroupParams.self,

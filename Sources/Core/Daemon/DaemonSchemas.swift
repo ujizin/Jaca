@@ -122,7 +122,7 @@ extension DaemonSchema {
     ])
 
     static let overrideGroup = DaemonSchema.object(["id": .uuid], optional: [
-        "name": .string, "enabled": .boolean, "createdAt": .date,
+        "name": .string, "enabled": .boolean, "createdAt": .date, "parentID": .uuid,
     ])
 
     static let overridesState = DaemonSchema.object(optional: [

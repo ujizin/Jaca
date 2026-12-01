@@ -498,6 +498,44 @@ final class DaemonCLITests: XCTestCase {
         XCTAssertEqual(missing.status, 1, "no such group")
     }
 
+    /// Nested groups from the command line: make one inside another, move it out and back,
+    /// refuse a loop, and delete the outer group with everything in it.
+    func test_jaca_nestedGroups() async throws {
+        try await openCaptures()
+        let step1 = try await run("overrides add --from 3fa2b --name Orders")
+        XCTAssertEqual(step1.status, 0, step1.printed.errText)
+        let step2 = try await run("overrides mkgroup Deals")
+        XCTAssertEqual(step2.status, 0, step2.printed.errText)
+        let made = try await run("overrides mkgroup Hot --in deals --json")
+        XCTAssertEqual(made.status, 0, made.printed.errText)
+        let deals = try XCTUnwrap(overrides.state.groups.first { $0.name == "Deals" })
+        let hot = try XCTUnwrap(overrides.state.groups.first { $0.name == "Hot" })
+        XCTAssertEqual(hot.parentID, deals.id)
+        XCTAssertEqual((try json(made.printed) as? [[String: Any]])?.first?["path"] as? String, "Deals / Hot")
+
+        let step3 = try await run("overrides group orders hot")
+        XCTAssertEqual(step3.status, 0, step3.printed.errText)
+        let listed = try await run("overrides list")
+        XCTAssertTrue(listed.printed.outText.contains("Deals / Hot"), listed.printed.outText)
+
+        let step4 = try await run("overrides unnest hot")
+        XCTAssertEqual(step4.status, 0, step4.printed.errText)
+        XCTAssertNil(overrides.state.groups.first { $0.id == hot.id }?.parentID)
+        let step5 = try await run("overrides nest hot deals")
+        XCTAssertEqual(step5.status, 0, step5.printed.errText)
+        XCTAssertEqual(overrides.state.groups.first { $0.id == hot.id }?.parentID, deals.id)
+        let loop = try await run("overrides nest deals hot")
+        XCTAssertEqual(loop.status, 1, "a group can't go into a group inside it")
+        XCTAssertNil(overrides.state.groups.first { $0.id == deals.id }?.parentID)
+
+        let step6 = try await run("overrides rmgroup deals --json")
+        XCTAssertEqual(step6.status, 0, step6.printed.errText)
+        XCTAssertEqual((try json(step6.printed) as? [[String: Any]])?.compactMap { $0["path"] as? String },
+                       ["Deals", "Deals / Hot"], "rmgroup lists every group it deleted")
+        XCTAssertEqual(overrides.state.groups, [], "the group inside goes too")
+        XCTAssertEqual(overrides.state.rules, [], "and the rule in it")
+    }
+
     func test_jaca_rawShowsCredentials() async throws {
         try await openCaptures()
         let shown = try await run("net show 3fa2b --raw")

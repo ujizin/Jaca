@@ -25,11 +25,14 @@ enum CLICommand: Equatable {
     case overridesSetEnabled(rule: String, enabled: Bool)
     case overridesRemove(rule: String)
     case overridesGroups
-    case overridesNewGroup(name: String)
+    /// `parent` nil: at the top level.
+    case overridesNewGroup(name: String, parent: String?)
     case overridesRemoveGroup(group: String)
     case overridesSetGroupEnabled(group: String, enabled: Bool)
     /// `group` nil: `ungroup`.
     case overridesSetGroup(rule: String, group: String?)
+    /// `parent` nil: `unnest`.
+    case overridesSetGroupParent(group: String, parent: String?)
     /// `--help`: usage, then the daemon methods behind the commands under `path`.
     case help(path: [String])
     /// Arguments that don't parse: usage for the commands under `path`, exit status 2.
@@ -69,10 +72,12 @@ enum CLIUsage {
               methods: ["overrides.setEnabled", "overrides.saveGroup"]),
         Entry(path: ["overrides", "rm"], arguments: "RULE", methods: ["overrides.remove"]),
         Entry(path: ["overrides", "groups"], arguments: "", methods: ["overrides.state"]),
-        Entry(path: ["overrides", "mkgroup"], arguments: "NAME", methods: ["overrides.saveGroup"]),
+        Entry(path: ["overrides", "mkgroup"], arguments: "NAME [--in GROUP]", methods: ["overrides.saveGroup"]),
         Entry(path: ["overrides", "rmgroup"], arguments: "GROUP", methods: ["overrides.removeGroup"]),
         Entry(path: ["overrides", "group"], arguments: "RULE GROUP", methods: ["overrides.setGroup"]),
         Entry(path: ["overrides", "ungroup"], arguments: "RULE", methods: ["overrides.setGroup"]),
+        Entry(path: ["overrides", "nest"], arguments: "GROUP PARENT", methods: ["overrides.setGroupParent"]),
+        Entry(path: ["overrides", "unnest"], arguments: "GROUP", methods: ["overrides.setGroupParent"]),
     ]
 
     /// The `jacad` client commands `jaca` also runs.
@@ -220,9 +225,9 @@ enum CLIParser {
             guard scan(arguments, positionals: 0) != nil else { return nil }
             return .overridesGroups
         case ["overrides", "mkgroup"]:
-            guard let a = scan(arguments, positionals: 1), let name = a.positionals.first,
+            guard let a = scan(arguments, valued: ["--in"], positionals: 1), let name = a.positionals.first,
                   !name.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
-            return .overridesNewGroup(name: name)
+            return .overridesNewGroup(name: name, parent: a.values["--in"])
         case ["overrides", "rmgroup"]:
             guard let a = scan(arguments, positionals: 1), let group = a.positionals.first else { return nil }
             return .overridesRemoveGroup(group: group)
@@ -232,6 +237,12 @@ enum CLIParser {
         case ["overrides", "ungroup"]:
             guard let a = scan(arguments, positionals: 1), let rule = a.positionals.first else { return nil }
             return .overridesSetGroup(rule: rule, group: nil)
+        case ["overrides", "nest"]:
+            guard let a = scan(arguments, positionals: 2), a.positionals.count == 2 else { return nil }
+            return .overridesSetGroupParent(group: a.positionals[0], parent: a.positionals[1])
+        case ["overrides", "unnest"]:
+            guard let a = scan(arguments, positionals: 1), let group = a.positionals.first else { return nil }
+            return .overridesSetGroupParent(group: group, parent: nil)
         case ["overrides", "rm"]:
             guard let a = scan(arguments, positionals: 1), let rule = a.positionals.first else { return nil }
             return .overridesRemove(rule: rule)

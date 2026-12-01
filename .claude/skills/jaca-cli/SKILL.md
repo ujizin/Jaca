@@ -74,17 +74,23 @@ jaca overrides generalize "Orders down"                        # the same rewrit
 jaca overrides disable "Orders down"
 jaca overrides enable 9c41
 jaca overrides rm 9c41
-jaca overrides groups                                          # the groups, with their rule counts
+jaca overrides groups                                          # the groups, with their rule counts and paths
 jaca overrides mkgroup "Deals"
+jaca overrides mkgroup "Declined" --in Deals                   # a group inside a group
+jaca overrides nest Declined Deals                             # move a group into another group
+jaca overrides unnest Declined                                 # move a group to the top level
 jaca overrides group 9c41 Deals                                # put a rule in a group
 jaca overrides ungroup 9c41
 jaca overrides disable --group Deals                           # every rule in it stops applying
-jaca overrides rmgroup Deals                                   # its rules stay, in no group
+jaca overrides rmgroup Deals                                   # deletes its groups and rules too
 ```
 
-- A **group** collects rules. A rule applies only when it and its group are both enabled; a rule
-  keeps its own `enabled` while its group is off. The list order is the precedence: the rules of
-  each group, in group order, then the rules in no group. `list` shows each rule's `group`.
+- A **group** collects rules and other groups, like a directory, with no depth limit. A rule
+  applies only when it, its group and every group above it are enabled; a rule keeps its own
+  `enabled` while a group is off. The list order is the precedence: in each group, the rules of
+  the groups inside it first, then its own rules; the rules in no group last. `list` shows each
+  rule's `group` as a path ("Deals / Declined"). A group name or a path picks a group.
+  `rmgroup` deletes the groups and rules inside the group too.
 
 - `add --from REQUEST` makes a rule that matches the request's method and URL (query dropped) and
   answers with the captured status, headers and body. `--status`, `--body-file` (`-` reads stdin)
