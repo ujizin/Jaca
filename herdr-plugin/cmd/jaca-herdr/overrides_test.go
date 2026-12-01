@@ -1526,3 +1526,32 @@ func TestMatchingRuleOnAppliesTheRoutedHostFilter(t *testing.T) {
 		}
 	}
 }
+
+// MITM HTTPS debugging matches through the same active rules: a rule under a nested group fires
+// on the device proxy only while every group above it is on, and only on its routed hosts.
+func TestNestedGroupOnTheMITMProxy(t *testing.T) {
+	s := overridesState{MasterEnabled: true, HasGroups: true, Groups: []overrideGroup{
+		{ID: groupA, Name: "Checkout", Enabled: true},
+		{ID: groupB, Name: "Cards", Enabled: true, ParentID: groupA},
+	}, Rules: []overrideRule{ovRule("**/v1/users", func(r *overrideRule) {
+		r.GroupID, r.RoutedHosts = groupB, []string{"api.prod.com"}
+	})}}
+	v := testNetViewer(t)
+	v.state = netState{HasSelectedMode: true, SelectedSourceID: "mitm", OfferedSourceIDs: []string{"mitm"}}
+	match := func(url string) bool {
+		_, ok := v.rules.matchingRuleOn(url, "GET", v.transport(), v.device.ID)
+		return ok
+	}
+	if v.transport() != transportMITMProxy {
+		t.Fatalf("transport = %q", v.transport())
+	}
+	v.setOverrides(s)
+	if !match("https://api.prod.com/v1/users") || match("https://api.staging.com/v1/users") {
+		t.Error("with every group on, the rule should match only its routed host")
+	}
+	s.Groups[0].Enabled = false
+	v.setOverrides(s)
+	if match("https://api.prod.com/v1/users") {
+		t.Error("a rule under a group whose parent is off matched on the MITM proxy")
+	}
+}

@@ -221,6 +221,30 @@ final class OverrideCompilerTests: XCTestCase {
         }
     }
 
+    /// MITM HTTPS debugging resolves through the same compiled set as the agent, so a rule under a
+    /// nested group applies on the device proxy only while every group above it is on, and the
+    /// routed-host filter still holds.
+    func test_mitmResolverHonorsNestedGroups() {
+        var checkout = OverrideGroup(name: "Checkout")
+        let cards = OverrideGroup(name: "Cards", parentID: checkout.id)
+        var r = rule("**/path", hosts: ["a.com"])
+        r.groupID = cards.id
+        r.action = .respond(OverrideResponseSpec(statusCode: 418, body: .inline("")))
+        func resolve(_ url: String, _ groups: [OverrideGroup]) -> InterceptAction {
+            let resolver = OverrideResolver(ruleSet: OverrideCompiler.compile([r], masterEnabled: true, groups: groups))
+            let request = InterceptedRequest(method: "GET", url: url, transport: .mitmProxy,
+                                             deviceID: "emulator-5554")
+            return resolver.resolve(request, capabilities: .desktopTerminated).0.action
+        }
+
+        guard case .respond = resolve("https://a.com/path", [checkout, cards]) else {
+            return XCTFail("a rule under groups that are all on did not apply on the MITM proxy")
+        }
+        XCTAssertEqual(resolve("https://b.com/path", [checkout, cards]), .proceed)
+        checkout.enabled = false
+        XCTAssertEqual(resolve("https://a.com/path", [checkout, cards]), .proceed)
+    }
+
     // MARK: - Diagnostics
 
     func test_emptyPatternIsDiagnosedNotCompiled() {
