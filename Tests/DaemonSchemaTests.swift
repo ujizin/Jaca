@@ -137,8 +137,9 @@ final class DaemonSchemaTests: XCTestCase {
         state.armings = armingStates.map { .init(target: InterceptTarget(deviceID: "sim", package: "com.x"), state: $0) }
         state.lastActivity = "12:00 · applied Stub"
         state.reclaimedTunnelCount = 1
-        state.groups = [OverrideGroup(id: Self.groupID, name: "Deals", enabled: false)]
-        try assertDescribed(state.groups[0], by: .overrideGroup, "OverrideGroup")
+        state.groups = [OverrideGroup(id: Self.groupID, name: "Deals", enabled: false),
+                        OverrideGroup(name: "Inner", parentID: Self.groupID)]
+        try assertDescribed(state.groups[1], by: .overrideGroup, "OverrideGroup")
         try assertDescribed(state, by: .overridesState, "OverridesState")
     }
 

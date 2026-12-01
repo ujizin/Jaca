@@ -68,8 +68,8 @@ final class OverridesEngine {
     init() {
         // Synchronous so the first frame already has the user's rules — the cache-first rule.
         if let rules = OverrideRuleStore.loadIfReadable(), let groups = OverrideRuleStore.loadGroupsIfReadable() {
-            state.groups = groups
-            state.rules = OverrideGrouping.normalized(rules, groups: groups)
+            state.groups = OverrideGrouping.normalizedGroups(groups)
+            state.rules = OverrideGrouping.normalized(rules, groups: state.groups)
         } else {
             // Nothing in memory to fall back on: hold saves until the file reads again, so the
             // first edit doesn't replace the user's library with one rule.
@@ -88,8 +88,8 @@ final class OverridesEngine {
     func reload() {
         diskStamp = Self.diskModified
         if let rules = OverrideRuleStore.loadIfReadable(), let groups = OverrideRuleStore.loadGroupsIfReadable() {
-            state.groups = groups
-            state.rules = OverrideGrouping.normalized(rules, groups: groups)
+            state.groups = OverrideGrouping.normalizedGroups(groups)
+            state.rules = OverrideGrouping.normalized(rules, groups: state.groups)
             diskUnreadable = false
         } else {
             JacaLog.error("override", "\(OverrideRuleStore.directory.path) has a file that isn't readable JSON; keeping the \(state.rules.count) rule(s) in memory")
@@ -274,52 +274,83 @@ final class OverridesEngine {
 
     // MARK: - Groups
 
-    /// Adds a group at the end of the list, or replaces the one with its id (a rename, or its
-    /// switch).
+    /// Adds a group, or replaces the one with its id (a rename, or its switch). A new group goes
+    /// at the end of its parent's groups (`parentID`, or the top level when that group is gone).
+    /// A saved group keeps its parent: only `setGroupParent` moves it, so a client that doesn't
+    /// know about nested groups can't move one to the top level by renaming it.
     func saveGroup(_ group: OverrideGroup) {
         syncFromDisk()
+        var group = group
         if let index = state.groups.firstIndex(where: { $0.id == group.id }) {
+            group.parentID = state.groups[index].parentID
             state.groups[index] = group
         } else {
+            if OverrideGrouping.group(group.parentID, in: state.groups) == nil { group.parentID = nil }
             state.groups.append(group)
         }
-        state.rules = OverrideGrouping.normalized(state.rules, groups: state.groups)
+        reorder()
         persistAndRepublish()
     }
 
-    /// Deletes a group. Its rules stay, in no group.
+    /// Deletes a group, every group inside it, and the rules in all of them.
     func removeGroup(_ id: UUID) {
         syncFromDisk()
         guard state.groups.contains(where: { $0.id == id }) else { return }
-        state.groups.removeAll { $0.id == id }
-        for index in state.rules.indices where state.rules[index].groupID == id {
-            state.rules[index].groupID = nil
+        let gone = OverrideGrouping.descendants(of: id, in: state.groups).union([id])
+        state.groups.removeAll { gone.contains($0.id) }
+        let removed = state.rules.filter { $0.groupID.map(gone.contains) ?? false }
+        state.rules.removeAll { $0.groupID.map(gone.contains) ?? false }
+        for rule in removed {
+            state.hitCounts.removeValue(forKey: rule.id.uuidString)
+            state.lastHitAt.removeValue(forKey: rule.id.uuidString)
         }
-        state.rules = OverrideGrouping.normalized(state.rules, groups: state.groups)
+        reorder()
         persistAndRepublish()
     }
 
-    /// Moves a group, and with it the precedence of all its rules.
+    /// Moves a group among the groups next to it (the same parent), and with it the precedence
+    /// of all its rules.
     func moveGroup(_ id: UUID, by offset: Int) {
         syncFromDisk()
-        guard let index = state.groups.firstIndex(where: { $0.id == id }) else { return }
-        let (target, overflow) = index.addingReportingOverflow(offset)
-        guard !overflow, state.groups.indices.contains(target) else { return }
-        state.groups.swapAt(index, target)
-        state.rules = OverrideGrouping.normalized(state.rules, groups: state.groups)
+        guard let group = state.groups.first(where: { $0.id == id }) else { return }
+        let siblings = state.groups.indices.filter { state.groups[$0].parentID == group.parentID }
+        guard let position = siblings.firstIndex(where: { state.groups[$0].id == id }) else { return }
+        let (target, overflow) = position.addingReportingOverflow(offset)
+        guard !overflow, siblings.indices.contains(target) else { return }
+        state.groups.swapAt(siblings[position], siblings[target])
+        reorder()
         persistAndRepublish()
     }
 
-    /// Puts a rule at the end of a group, or (`groupID` nil, or a group that is gone) at the end
-    /// of the rules in no group.
+    /// Puts a group, with what is inside it, at the end of another group's groups, or (`parent`
+    /// nil) at the end of the top level. Into itself or into a group inside it does nothing.
+    func setGroupParent(_ parent: UUID?, for id: UUID) {
+        syncFromDisk()
+        guard let index = state.groups.firstIndex(where: { $0.id == id }),
+              OverrideGrouping.canMove(id, into: parent, groups: state.groups) else { return }
+        var group = state.groups.remove(at: index)
+        group.parentID = parent
+        state.groups.append(group)
+        reorder()
+        persistAndRepublish()
+    }
+
+    /// Puts a rule at the end of a group's own rules, or (`groupID` nil, or a group that is gone)
+    /// at the end of the rules in no group.
     func setGroup(_ groupID: UUID?, for id: UUID) {
         syncFromDisk()
         guard let index = state.rules.firstIndex(where: { $0.id == id }) else { return }
         var rule = state.rules.remove(at: index)
         rule.groupID = state.groups.contains { $0.id == groupID } ? groupID : nil
         state.rules.append(rule)
-        state.rules = OverrideGrouping.normalized(state.rules, groups: state.groups)
+        reorder()
         persistAndRepublish()
+    }
+
+    /// Puts the groups, then the rules, back in display order.
+    private func reorder() {
+        state.groups = OverrideGrouping.normalizedGroups(state.groups)
+        state.rules = OverrideGrouping.normalized(state.rules, groups: state.groups)
     }
 
     // MARK: - Internals

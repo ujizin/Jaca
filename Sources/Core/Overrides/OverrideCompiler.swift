@@ -42,13 +42,15 @@ struct OverrideRuleSet: Sendable {
 /// Turns the user's rule list into an `OverrideRuleSet`.
 enum OverrideCompiler {
 
-    /// A rule in a group that is off is left out, like a rule that is off itself.
+    /// A rule in a group that is off, or inside one that is off, is left out, like a rule that is
+    /// off itself.
     static func compile(_ rules: [OverrideRule], masterEnabled: Bool,
                         groups: [OverrideGroup] = []) -> OverrideRuleSet {
         var compiled: [CompiledRule] = []
         var diagnostics: [UUID: String] = [:]
 
-        for rule in rules where OverrideGrouping.isActive(rule, groups: groups) {
+        let activeGroups = OverrideGrouping.activeGroupIDs(groups)
+        for rule in rules where OverrideGrouping.isActive(rule, groups: groups, activeGroups: activeGroups) {
             switch rule.matcher.kind {
             case .glob:
                 switch OverrideMatching.compileGlob(rule.matcher.pattern) {

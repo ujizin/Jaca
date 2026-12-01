@@ -329,23 +329,28 @@ In the menu, `↑` `↓` or `j` `k` move, `Enter` runs the item and `Esc` closes
 | `n` | New override. |
 | `space` or `Shift+Enter` | Enable or disable the rule (or the group and all its rules). A click on a rule's switch does the same. |
 | `d` | Duplicate the rule. |
-| `x` or `Backspace` | Delete the rule. On a group, delete the group. Its rules stay, in no group. |
-| `K` `J` | Move the rule (or the group) up or down. |
-| `g` | Move the rule into a group or out of one. |
+| `x` or `Backspace` | Delete the rule. On a group, delete the group with every group and rule in it. A group that holds anything asks first. |
+| `K` `J` | Move the rule up or down, or the group among the groups beside it. |
+| `g` | Move the rule into a group or out of one. On a group, move it into another group or to the top level. The pickers list groups by path, and leave out the group itself and the groups in it. |
 | `N` | New group, then rename it. Same as the New group button. |
 | `r` | Rename the group. `Enter` saves, `Esc` cancels. |
 | `m` | Pause or resume all overrides. |
 | `L` | Show Jaca's log (`~/.jaca/logs/jaca.log`) in Finder. |
 | `Esc`, `q` or `o` | Close the list. |
 
-The groups show with a jacad that supports them. Each group is one row above the rules in no
-group. A click on a group's name opens the group's popup. A right click on a row shows its
-actions as a menu.
+The groups show with a jacad that supports them. Groups nest like directories. Each top-level
+group is one row above the rules in no group. A group row shows how many rules it holds, and how
+many groups when it holds any. A click on a group's name opens the group's popup. A right click
+on a row shows its actions as a menu. A rule is active only when it, its group and every group
+above it are on. Otherwise it is dimmed and does not match.
 
-**A group's popup.** The popup has the group's name as its title. It has the group's switch
-(`m`), its rules with the same keys as the list (`K` `J` move a rule inside the group), and the
-New override (makes a rule in the group), Rename group (`r`) and Delete group buttons. `Esc`
-goes back to the list. `q` or `o` closes the overrides.
+**A group's popup.** The popup has the group's path as its title (`Checkout / Cards`). It has the
+group's switch (`m`), the groups in it as rows, then its rules, with the same keys as the list
+(`K` `J` move a rule inside the group). `Enter` on a group row opens that group's popup over this
+one. The New override (makes a rule in the group), New group (`N`, makes a group in it), Rename
+group (`r`) and Delete group buttons act on the open group. `Esc` goes back one popup, to the
+group it is in or to the list. `q` or `o` closes the overrides. When a group in the open stack is
+deleted elsewhere, the popups go back to the deepest group that still exists.
 
 ### Rule editor
 

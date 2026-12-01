@@ -99,8 +99,7 @@ final class OverrideGroupTests: XCTestCase {
 
         engine.removeGroup(deals.id)
         XCTAssertEqual(engine.state.groups, [])
-        XCTAssertEqual(engine.state.rules.map(\.name), ["b", "a"], "deleting a group keeps its rules")
-        XCTAssertNil(engine.state.rules.first?.groupID)
+        XCTAssertEqual(engine.state.rules.map(\.name), ["a"], "deleting a group deletes its rules")
     }
 
     func test_engine_moveGroup_movesItsRulesPrecedence() {
@@ -141,6 +140,111 @@ final class OverrideGroupTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: OverrideRuleStore.rulesURL.path))
     }
 
+    // MARK: - Nested groups
+
+    /// Outer > (Inner > Deep), Other. Each group has one rule, and one rule is in no group.
+    private func nestedLibrary() -> (groups: [OverrideGroup], rules: [OverrideRule]) {
+        let outer = OverrideGroup(name: "Outer")
+        let inner = OverrideGroup(name: "Inner", parentID: outer.id)
+        let deep = OverrideGroup(name: "Deep", parentID: inner.id)
+        let other = OverrideGroup(name: "Other")
+        // Children before parents: normalizing puts each group after its parent.
+        let groups = [deep, inner, outer, other]
+        let rules = [rule("loose"), rule("o", in: outer), rule("x", in: other), rule("d", in: deep), rule("i", in: inner)]
+        return (groups, rules)
+    }
+
+    func test_nested_groupsAreInDisplayOrder_andRulesInPrecedenceOrder() {
+        let (groups, rules) = nestedLibrary()
+        XCTAssertEqual(OverrideGrouping.normalizedGroups(groups).map(\.name), ["Outer", "Inner", "Deep", "Other"])
+        XCTAssertEqual(OverrideGrouping.normalized(rules, groups: groups).map(\.name), ["d", "i", "o", "x", "loose"],
+                       "the groups inside a group come before its own rules")
+        let sections = OverrideGrouping.sections(rules, groups: groups)
+        XCTAssertEqual(sections.map(\.group?.name), ["Outer", "Inner", "Deep", "Other", nil])
+        XCTAssertEqual(sections.map(\.depth), [0, 1, 2, 0, 0])
+        let tree = OverrideGrouping.tree(rules, groups: groups)
+        XCTAssertEqual(tree.nodes.map(\.group.name), ["Outer", "Other"])
+        XCTAssertEqual(tree.nodes.first?.ruleCount, 3)
+        XCTAssertEqual(tree.loose.map(\.name), ["loose"])
+    }
+
+    func test_nested_pathsDepthsAndDescendants() {
+        let (groups, _) = nestedLibrary()
+        let outer = groups[2], inner = groups[1], deep = groups[0], other = groups[3]
+        XCTAssertEqual(OverrideGrouping.path(of: deep.id, in: groups), "Outer / Inner / Deep")
+        XCTAssertEqual(OverrideGrouping.depth(of: deep.id, in: groups), 2)
+        XCTAssertEqual(OverrideGrouping.descendants(of: outer.id, in: groups), [inner.id, deep.id])
+        XCTAssertFalse(OverrideGrouping.canMove(outer.id, into: deep.id, groups: groups), "into a group inside it")
+        XCTAssertFalse(OverrideGrouping.canMove(outer.id, into: outer.id, groups: groups), "into itself")
+        XCTAssertFalse(OverrideGrouping.canMove(outer.id, into: UUID(), groups: groups), "into a group that is gone")
+        XCTAssertTrue(OverrideGrouping.canMove(deep.id, into: other.id, groups: groups))
+        XCTAssertTrue(OverrideGrouping.canMove(deep.id, into: nil, groups: groups))
+    }
+
+    func test_nested_aGroupThatIsOff_turnsOffEveryGroupInsideIt() {
+        var (groups, rules) = nestedLibrary()
+        groups[2].enabled = false // Outer
+        let set = OverrideCompiler.compile(rules, masterEnabled: true, groups: groups)
+        XCTAssertEqual(set.rules.map(\.rule.name).sorted(), ["loose", "x"])
+        XCTAssertFalse(OverrideGrouping.isActive(rules[3], groups: groups), "two levels below the group that is off")
+        XCTAssertEqual(OverrideGrouping.activeGroupIDs(groups), [groups[3].id])
+    }
+
+    func test_nested_aLoopOrAMissingParent_isRepairedToTheTopLevel() {
+        let a = UUID(), b = UUID()
+        let groups = [OverrideGroup(id: a, name: "A", parentID: b), OverrideGroup(id: b, name: "B", parentID: a),
+                      OverrideGroup(name: "Lost", parentID: UUID())]
+        let fixed = OverrideGrouping.normalizedGroups(groups)
+        XCTAssertEqual(fixed.map(\.name), ["A", "B", "Lost"])
+        XCTAssertNil(fixed[0].parentID, "the loop is broken at its first group")
+        XCTAssertEqual(fixed[1].parentID, a)
+        XCTAssertNil(fixed[2].parentID)
+        XCTAssertEqual(OverrideGrouping.ancestors(of: a, in: groups).map(\.name), ["B"], "no endless walk")
+        XCTAssertTrue(OverrideGrouping.isActive(rule("r", in: groups[0]), groups: groups))
+    }
+
+    func test_engine_nestedGroupEdits() throws {
+        let engine = OverridesEngine()
+        let outer = OverrideGroup(name: "Outer"), other = OverrideGroup(name: "Other")
+        engine.saveGroup(outer)
+        engine.saveGroup(other)
+        engine.saveGroup(OverrideGroup(name: "Inner", parentID: outer.id))
+        let inner = try XCTUnwrap(engine.state.groups.first { $0.name == "Inner" })
+        XCTAssertEqual(engine.state.groups.map(\.name), ["Outer", "Inner", "Other"])
+
+        // A rename that doesn't send the parent (an older client) keeps the group where it is.
+        engine.saveGroup(OverrideGroup(id: inner.id, name: "Renamed"))
+        XCTAssertEqual(engine.state.groups.first { $0.id == inner.id }?.parentID, outer.id)
+
+        engine.save(rule("i", in: inner))
+        engine.save(rule("o", in: outer))
+        engine.save(rule("x", in: other))
+        XCTAssertEqual(engine.state.rules.map(\.name), ["i", "o", "x"])
+
+        // Move among siblings only: Outer and Other swap, Inner stays in Outer.
+        engine.moveGroup(other.id, by: -1)
+        XCTAssertEqual(engine.state.groups.map(\.name), ["Other", "Outer", "Renamed"])
+        XCTAssertEqual(engine.state.rules.map(\.name), ["x", "i", "o"])
+        engine.moveGroup(inner.id, by: 1)
+        XCTAssertEqual(engine.state.groups.map(\.name), ["Other", "Outer", "Renamed"], "no sibling to move past")
+
+        // Into a group inside it: nothing happens.
+        engine.setGroupParent(inner.id, for: outer.id)
+        XCTAssertNil(engine.state.groups.first { $0.id == outer.id }?.parentID)
+        engine.setGroupParent(other.id, for: outer.id)
+        XCTAssertEqual(engine.state.groups.map(\.name), ["Other", "Outer", "Renamed"])
+        XCTAssertEqual(engine.state.groups.first { $0.id == outer.id }?.parentID, other.id)
+        XCTAssertEqual(engine.state.rules.map(\.name), ["i", "o", "x"])
+
+        // A second engine reads the tree back.
+        XCTAssertEqual(OverridesEngine().state.groups.map(\.parentID), [nil, other.id, outer.id])
+
+        // Deleting the top group deletes everything in it, at every depth.
+        engine.removeGroup(other.id)
+        XCTAssertEqual(engine.state.groups, [])
+        XCTAssertEqual(engine.state.rules, [])
+    }
+
     // MARK: - Files from before groups
 
     func test_aRuleSavedBeforeGroups_loadsInNoGroup() throws {
@@ -158,6 +262,26 @@ final class OverrideGroupTests: XCTestCase {
             OverrideGroup.self, from: Data(#"{"id":"6F9619FF-8B86-D011-B42D-00CF4FC964FF"}"#.utf8))
         XCTAssertEqual(group.name, "")
         XCTAssertTrue(group.enabled)
+        XCTAssertNil(group.parentID)
+    }
+
+    /// A groups.json from before nested groups has no parentID: every group loads at the top
+    /// level, with nothing dropped.
+    func test_aGroupsFileFromBeforeNesting_loadsAtTheTopLevel() throws {
+        let old = #"[{"id":"6F9619FF-8B86-D011-B42D-00CF4FC964FF","name":"Deals","enabled":false,"#
+            + #""createdAt":"2026-01-01T00:00:00Z"},{"id":"7F9619FF-8B86-D011-B42D-00CF4FC964FF","name":"Users"}]"#
+        try Data(old.utf8).write(to: OverrideRuleStore.groupsURL)
+        let groups = OverrideRuleStore.loadGroups()
+        XCTAssertEqual(groups.map(\.name), ["Deals", "Users"])
+        XCTAssertEqual(groups.map(\.parentID), [nil, nil])
+        XCTAssertEqual(groups.first?.enabled, false)
+    }
+
+    func test_parentID_roundTripsThroughTheGroupsFile() throws {
+        let outer = OverrideGroup(name: "Outer")
+        let inner = OverrideGroup(name: "Inner", parentID: outer.id)
+        XCTAssertTrue(OverrideRuleStore.saveGroups([outer, inner]))
+        XCTAssertEqual(OverrideRuleStore.loadGroups().map(\.parentID), [nil, outer.id])
     }
 
     func test_aStateFromADaemonBeforeGroups_decodesWithNoGroups() throws {

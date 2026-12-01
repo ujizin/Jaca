@@ -1325,3 +1325,134 @@ func TestRuleEffectiveEnabled(t *testing.T) {
 		t.Error("a rule in an enabled group didn't match")
 	}
 }
+
+// A group's parentID reads as an uppercase UUID. A group from an old daemon has none, and a null
+// or a parentID that is no UUID is the top level. It goes back on save only when there is one.
+func TestOverrideGroupParentWire(t *testing.T) {
+	cases := map[string]struct{ text, want string }{
+		"absent":    {`{"id":"` + groupB + `","name":"Cards"}`, ""},
+		"null":      {`{"id":"` + groupB + `","parentID":null}`, ""},
+		"no UUID":   {`{"id":"` + groupB + `","parentID":"checkout"}`, ""},
+		"lowercase": {`{"id":"` + groupB + `","parentID":"` + strings.ToLower(groupA) + `"}`, groupA},
+	}
+	for name, c := range cases {
+		var g overrideGroup
+		if err := json.Unmarshal([]byte(c.text), &g); err != nil || g.ParentID != c.want || g.ID != groupB {
+			t.Errorf("%s: %+v (%v), want parent %q", name, g, err, c.want)
+			continue
+		}
+		encoded, _ := json.Marshal(g)
+		if has := strings.Contains(string(encoded), `"parentID"`); has != (c.want != "") {
+			t.Errorf("%s: encoded as %s", name, encoded)
+		}
+		var again overrideGroup
+		if json.Unmarshal(encoded, &again) != nil || again != g {
+			t.Errorf("%s: round trip %+v, want %+v", name, again, g)
+		}
+	}
+}
+
+// Group ids for the tree tests.
+const (
+	groupC = "C0000000-0000-4000-8000-0000000000C1"
+	groupD = "D0000000-0000-4000-8000-0000000000D1"
+	groupE = "E0000000-0000-4000-8000-0000000000E1"
+	groupF = "F0000000-0000-4000-8000-0000000000F1"
+	groupG = "A0000000-0000-4000-8000-0000000000A2"
+	noSuch = "A0000000-0000-4000-8000-0000000000A3"
+)
+
+// treeState is A > B > C, D whose parent is not listed, E and F that name each other as parent,
+// G in E, and H that names itself.
+func treeState() overridesState {
+	return overridesState{MasterEnabled: true, HasGroups: true, Groups: []overrideGroup{
+		{ID: groupA, Name: "Checkout", Enabled: true},
+		{ID: groupB, Name: "Cards", Enabled: true, ParentID: groupA},
+		{ID: groupC, Name: "Visa", Enabled: true, ParentID: groupB},
+		{ID: groupD, Name: "Lost", Enabled: true, ParentID: noSuch},
+		{ID: groupE, Name: "Loop 1", Enabled: true, ParentID: groupF},
+		{ID: groupF, Name: "Loop 2", Enabled: true, ParentID: groupE},
+		{ID: groupG, Name: "In loop", Enabled: true, ParentID: groupE},
+		{ID: "A0000000-0000-4000-8000-0000000000A4", Name: "Self", Enabled: true, ParentID: "A0000000-0000-4000-8000-0000000000A4"},
+	}}
+}
+
+func groupNames(gs []overrideGroup) string {
+	var out []string
+	for _, g := range gs {
+		out = append(out, g.displayName())
+	}
+	return strings.Join(out, ",")
+}
+
+// The tree helpers: an unknown parent and a cycle read as the top level, and no walk loops.
+func TestOverrideGroupTree(t *testing.T) {
+	s := treeState()
+	if got := groupNames(s.childGroups("")); got != "Checkout,Lost,Loop 1,Loop 2,Self" {
+		t.Errorf("top level = %s", got)
+	}
+	if got := groupNames(s.childGroups(groupA)); got != "Cards" {
+		t.Errorf("in Checkout = %s", got)
+	}
+	if got := groupNames(s.childGroups(groupE)); got != "In loop" {
+		t.Errorf("in Loop 1 = %s", got)
+	}
+	for id, want := range map[string]string{
+		groupC: "Checkout / Cards / Visa", groupA: "Checkout", groupD: "Lost",
+		groupF: "Loop 2", groupG: "Loop 1 / In loop", noSuch: "",
+	} {
+		if got := s.groupPath(id); got != want {
+			t.Errorf("path of %s = %q, want %q", id, got, want)
+		}
+	}
+	if got := s.descendants(groupA); !reflect.DeepEqual(got, map[string]bool{groupB: true, groupC: true}) {
+		t.Errorf("descendants of Checkout = %v", got)
+	}
+	if got := s.descendants(groupE); !reflect.DeepEqual(got, map[string]bool{groupG: true}) {
+		t.Errorf("descendants of Loop 1 = %v", got)
+	}
+	if got := s.descendants(groupC); len(got) != 0 {
+		t.Errorf("descendants of Visa = %v", got)
+	}
+	if got := s.groupChain(groupC); !reflect.DeepEqual(got, []string{groupA, groupB, groupC}) {
+		t.Errorf("chain of Visa = %v", got)
+	}
+}
+
+// A rule is on only when it, its group and every group above it are on; a rule under a group
+// that is off doesn't match.
+func TestRuleOnThroughAncestors(t *testing.T) {
+	s := treeState()
+	in := func(group string) overrideRule {
+		return ovRule("https://a.com/**", func(r *overrideRule) { r.GroupID = group })
+	}
+	if !s.ruleOn(in(groupC)) || !s.ruleOn(in(groupG)) || !s.groupOn(groupC) {
+		t.Error("a rule under groups that are all on is off")
+	}
+	s.Groups[0].Enabled = false // Checkout
+	if s.ruleOn(in(groupC)) || s.ruleOn(in(groupB)) || s.groupOn(groupC) || s.ruleApplies(in(groupC)) {
+		t.Error("a rule under a group that is off is on")
+	}
+	if !s.ruleOn(in(groupD)) || !s.ruleOn(in("")) {
+		t.Error("a group outside Checkout went off with it")
+	}
+	s.Groups[0].Enabled = true
+	s.Groups[4].Enabled = false // Loop 1
+	if s.ruleOn(in(groupG)) || !s.ruleOn(in(groupF)) {
+		t.Error("a cycle broke the ancestor walk")
+	}
+
+	s = treeState()
+	s.Groups[0].Enabled = false
+	s.Rules = []overrideRule{in(groupC)}
+	v := testNetViewer(t)
+	v.setOverrides(s)
+	if _, ok := v.rules.matchingRule("https://a.com/x", "GET"); ok {
+		t.Error("a rule under a disabled group matched")
+	}
+	s.Groups[0].Enabled = true
+	v.setOverrides(s)
+	if _, ok := v.rules.matchingRule("https://a.com/x", "GET"); !ok {
+		t.Error("a rule under enabled groups didn't match")
+	}
+}

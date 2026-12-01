@@ -48,7 +48,10 @@ final class CLIParserTests: XCTestCase {
         XCTAssertEqual(parse("overrides disable 9c").command, .overridesSetEnabled(rule: "9c", enabled: false))
         XCTAssertEqual(parse("overrides rm 9c").command, .overridesRemove(rule: "9c"))
         XCTAssertEqual(parse("overrides groups").command, .overridesGroups)
-        XCTAssertEqual(parse("overrides mkgroup Deals").command, .overridesNewGroup(name: "Deals"))
+        XCTAssertEqual(parse("overrides mkgroup Deals").command, .overridesNewGroup(name: "Deals", parent: nil))
+        XCTAssertEqual(parse("overrides mkgroup Hot --in Deals").command, .overridesNewGroup(name: "Hot", parent: "Deals"))
+        XCTAssertEqual(parse("overrides nest Hot Deals").command, .overridesSetGroupParent(group: "Hot", parent: "Deals"))
+        XCTAssertEqual(parse("overrides unnest Hot").command, .overridesSetGroupParent(group: "Hot", parent: nil))
         XCTAssertEqual(parse("overrides rmgroup Deals").command, .overridesRemoveGroup(group: "Deals"))
         XCTAssertEqual(parse("overrides enable --group Deals").command, .overridesSetGroupEnabled(group: "Deals", enabled: true))
         XCTAssertEqual(parse("overrides disable --group=Deals").command, .overridesSetGroupEnabled(group: "Deals", enabled: false))
@@ -110,6 +113,7 @@ final class CLIParserTests: XCTestCase {
             ("overrides enable 9c --group Deals", ["overrides", "enable"]), ("overrides mkgroup", ["overrides", "mkgroup"]),
             ("overrides group 9c", ["overrides", "group"]), ("overrides ungroup", ["overrides", "ungroup"]),
             ("overrides groups x", ["overrides", "groups"]),
+            ("overrides nest Hot", ["overrides", "nest"]), ("overrides unnest", ["overrides", "unnest"]),
         ]
         for (line, path) in bad {
             XCTAssertEqual(parse(line).command, .usage(path: path), line)
@@ -162,6 +166,6 @@ final class CLIParserTests: XCTestCase {
         XCTAssertEqual(CLIUsage.methods(under: ["overrides"]),
                        ["overrides.state", "overrides.createFromTransaction", "overrides.save",
                         "overrides.setEnabled", "overrides.saveGroup", "overrides.remove",
-                        "overrides.removeGroup", "overrides.setGroup"])
+                        "overrides.removeGroup", "overrides.setGroup", "overrides.setGroupParent"])
     }
 }

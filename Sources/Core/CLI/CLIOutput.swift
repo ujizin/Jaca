@@ -281,12 +281,13 @@ struct CLIRule: CLIRow, Equatable {
     /// The status the rule answers with, when it sets one.
     var statusCode: Int?
     var hitCount: Int
-    /// The name of the group the rule is in.
+    /// The path of the group the rule is in: the names from the top-level group down, joined
+    /// with " / ".
     var group: String?
     /// The rule as the daemon holds it.
     var rule: OverrideRule
 
-    init(_ rule: OverrideRule, hitCount: Int, group: OverrideGroup? = nil) {
+    init(_ rule: OverrideRule, hitCount: Int, group: String? = nil) {
         id = rule.id
         name = rule.name
         enabled = rule.enabled
@@ -303,7 +304,7 @@ struct CLIRule: CLIRow, Equatable {
             action = "mapRemote"
         }
         self.hitCount = hitCount
-        self.group = group?.name
+        self.group = group
         self.rule = rule
     }
 
@@ -318,18 +319,26 @@ struct CLIGroup: CLIRow, Equatable {
     var id: UUID
     var name: String
     var enabled: Bool
-    /// How many rules are in the group.
+    /// How many rules are in the group itself, not in the groups inside it.
     var rules: Int
+    /// The group this group is in; nil at the top level.
+    var parent: UUID?
+    /// The names from the top-level group down to this one, joined with " / ".
+    var path: String
 
-    init(_ group: OverrideGroup, rules: Int) {
+    init(_ group: OverrideGroup, rules: Int, path: String? = nil) {
         id = group.id
         name = group.name
         enabled = group.enabled
         self.rules = rules
+        parent = group.parentID
+        self.path = path ?? group.name
     }
 
-    static let header = ["id", "enabled", "rules", "name"]
-    var cells: [String] { [CLITable.short(id), String(enabled), String(rules), name] }
+    static let header = ["id", "enabled", "rules", "parent", "path"]
+    var cells: [String] {
+        [CLITable.short(id), String(enabled), String(rules), parent.map(CLITable.short) ?? "", path]
+    }
 }
 
 struct CLIOverrides: Encodable, Equatable {
@@ -340,11 +349,15 @@ struct CLIOverrides: Encodable, Equatable {
     init(_ state: OverridesState) {
         masterEnabled = state.masterEnabled
         groups = OverrideGrouping.sections(state.rules, groups: state.groups).compactMap { section in
-            section.group.map { CLIGroup($0, rules: section.rules.count) }
+            section.group.map {
+                CLIGroup($0, rules: section.rules.count, path: OverrideGrouping.path(of: $0.id, in: state.groups))
+            }
         }
         rules = state.rules.map {
             CLIRule($0, hitCount: state.hitCounts[$0.id.uuidString] ?? 0,
-                    group: OverrideGrouping.group(of: $0, in: state.groups))
+                    group: OverrideGrouping.group(of: $0, in: state.groups).map {
+                        OverrideGrouping.path(of: $0.id, in: state.groups)
+                    })
         }
     }
 }

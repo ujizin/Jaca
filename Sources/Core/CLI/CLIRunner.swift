@@ -120,8 +120,13 @@ struct CLIRunner {
             printRows(CLIOverrides(try await overridesState()).groups)
             return 0
 
-        case .overridesNewGroup(let name):
-            let group = OverrideGroup(name: name)
+        case .overridesNewGroup(let name, let parent):
+            var parentID: UUID?
+            if let parent {
+                guard let picked = pickGroup(parent, from: try await overridesState()) else { return 1 }
+                parentID = picked.id
+            }
+            let group = OverrideGroup(name: name, parentID: parentID)
             let _: RPCEmpty = try await client.call("overrides.saveGroup", OverridesArea.GroupParams(group: group))
             // As the daemon holds it now.
             printRows(CLIOverrides(try await overridesState()).groups.filter { $0.id == group.id })
@@ -131,7 +136,9 @@ struct CLIRunner {
             let state = try await overridesState()
             guard let picked = pickGroup(group, from: state) else { return 1 }
             let _: RPCEmpty = try await client.call("overrides.removeGroup", OverridesArea.IDParams(id: picked.id))
-            printRows([picked])
+            // Every group that went, each with the count of its rules that went with it.
+            let gone = OverrideGrouping.descendants(of: picked.id, in: state.groups).union([picked.id])
+            printRows(CLIOverrides(state).groups.filter { gone.contains($0.id) })
             return 0
 
         case .overridesSetGroupEnabled(let group, let enabled):
@@ -153,6 +160,25 @@ struct CLIRunner {
             }
             let _: RPCEmpty = try await client.call("overrides.setGroup", OverridesArea.SetGroupParams(id: pickedRule.id, group: groupID))
             printRows(CLIOverrides(try await overridesState()).rules.filter { $0.id == pickedRule.id })
+            return 0
+
+        case .overridesSetGroupParent(let group, let parent):
+            let state = try await overridesState()
+            guard let picked = pickGroup(group, from: state) else { return 1 }
+            var parentID: UUID?
+            if let parent {
+                guard let pickedParent = pickGroup(parent, from: state) else { return 1 }
+                parentID = pickedParent.id
+            }
+            // The daemon ignores a move into the group itself or a group inside it. Report it
+            // here, where the user reads it, and exit non-zero.
+            guard OverrideGrouping.canMove(picked.id, into: parentID, groups: state.groups) else {
+                fail("a group can't go into itself or into a group inside it")
+                return 1
+            }
+            let _: RPCEmpty = try await client.call("overrides.setGroupParent",
+                                                    OverridesArea.SetParentParams(id: picked.id, parent: parentID))
+            printRows(CLIOverrides(try await overridesState()).groups.filter { $0.id == picked.id })
             return 0
 
         case .help(let path):
@@ -211,7 +237,7 @@ struct CLIRunner {
     }
 
     private func pickGroup(_ input: String, from state: OverridesState) -> CLIGroup? {
-        pick(input, from: CLIOverrides(state).groups, id: \.id.uuidString, names: { [$0.name] }, rows: { $0 }, missing: nil)
+        pick(input, from: CLIOverrides(state).groups, id: \.id.uuidString, names: { [$0.name, $0.path] }, rows: { $0 }, missing: nil)
     }
 
     /// The request whose id starts with `input`, looked up in every open capture.

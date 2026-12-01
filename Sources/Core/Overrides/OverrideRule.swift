@@ -48,18 +48,23 @@ struct OverrideRule: Codable, Sendable, Identifiable, Hashable {
 }
 
 /// A folder of rules, saved to `~/.jaca/network-overrides/groups.json`. Turned off, none of its
-/// rules apply, and each rule keeps its own switch for when the group is turned on again.
+/// rules apply (nor the rules of the groups inside it), and each rule keeps its own switch for
+/// when the group is turned on again. Groups nest with no depth limit, through `parentID`.
 struct OverrideGroup: Codable, Sendable, Identifiable, Hashable {
     let id: UUID
     var name: String = ""
     var enabled: Bool = true
     var createdAt: Date = Date()
+    /// The group this group is in. Nil, or an id no group has, puts it at the top level.
+    var parentID: UUID?
 
-    init(id: UUID = UUID(), name: String = "", enabled: Bool = true, createdAt: Date = Date()) {
+    init(id: UUID = UUID(), name: String = "", enabled: Bool = true, createdAt: Date = Date(),
+         parentID: UUID? = nil) {
         self.id = id
         self.name = name
         self.enabled = enabled
         self.createdAt = createdAt
+        self.parentID = parentID
     }
 }
 
@@ -199,7 +204,7 @@ extension OverrideRule {
 }
 
 extension OverrideGroup {
-    enum CodingKeys: String, CodingKey { case id, name, enabled, createdAt }
+    enum CodingKeys: String, CodingKey { case id, name, enabled, createdAt, parentID }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -210,6 +215,8 @@ extension OverrideGroup {
         createdAt = (try? c.decodeIfPresent(Date.self, forKey: .createdAt))
             ?? (try? c.decodeIfPresent(String.self, forKey: .createdAt)).flatMap { ISO8601DateFormatter().date(from: $0) }
             ?? Date()
+        // Absent in a file from before nested groups: the group is at the top level.
+        parentID  = try? c.decodeIfPresent(UUID.self, forKey: .parentID)
     }
 }
 

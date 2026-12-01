@@ -21,7 +21,7 @@ type overridesUI struct {
 	selRow   int         // list popup: the box row the selected list row starts on, as last drawn
 	hidden   bool        // the pane is too small to draw the popup: only Esc acts on it
 
-	group  string       // list popup: the id of the group open in its own popup; "" for the list of everything
+	groups []string     // list popup: the ids of the open group popups, the top level first; empty for the list of everything
 	rename *groupRename // list popup: the group whose name is being typed
 
 	// The open popup as last drawn: where it sits and what a click on each span does.
@@ -135,47 +135,74 @@ func (v *netViewer) openOverridesList() {
 
 func (v *netViewer) closeOverrides() {
 	v.focus, v.ovui.menu, v.ovui.draft, v.ovui.rename = netList, nil, nil, nil
-	v.ovui.group = ""
+	v.ovui.groups = nil
 }
 
-// openGroup shows a group in its own popup: its rules, its switch and its actions, under its name.
+// openGroupID is the id of the group whose popup is on top, "" for the list of everything.
+func (v *netViewer) openGroupID() string {
+	if n := len(v.ovui.groups); n > 0 {
+		return v.ovui.groups[n-1]
+	}
+	return ""
+}
+
+// openGroup shows a group in its own popup, over the popup it was opened from: the groups inside
+// it, its rules, its switch and its actions, under its path.
 func (v *netViewer) openGroup(id string) {
 	ui := &v.ovui
-	ui.group, ui.menu, ui.rename = id, nil, nil
+	ui.groups = append(append([]string(nil), ui.groups...), id)
+	ui.menu, ui.rename = nil, nil
 	ui.selected, ui.start = 0, 0
 }
 
-// closeGroup goes back from a group's popup to the list of everything, with the group selected.
+// closeGroup goes back from a group's popup to the popup under it (the group it is in, or the list
+// of everything), with the group selected.
 func (v *netViewer) closeGroup() {
-	id := v.ovui.group
-	v.ovui.group, v.ovui.menu, v.ovui.rename = "", nil, nil
-	v.ovui.start = 0
+	ui := &v.ovui
+	id := v.openGroupID()
+	if id == "" {
+		return
+	}
+	ui.groups = ui.groups[:len(ui.groups)-1]
+	ui.menu, ui.rename = nil, nil
+	ui.start = 0
 	v.selectID(v.overrides, id)
 }
 
-// openGroupOf is the group open in its own popup. A group that is gone (deleted elsewhere) closes
-// its popup, back to the list of everything.
+// openGroupOf is the group whose popup is on top. The stack follows the group's place in the
+// tree, so Esc goes to the group it is in now. When the group is gone (deleted elsewhere), the
+// popups go back to the deepest group that still exists, or to the list of everything.
 func (v *netViewer) openGroupOf() (overrideGroup, bool) {
 	ui := &v.ovui
-	if ui.group == "" {
+	id := v.openGroupID()
+	if id == "" {
 		return overrideGroup{}, false
 	}
-	if g, ok := v.overrides.group(ui.group); ok {
+	if g, ok := v.overrides.group(id); ok {
+		ui.groups = v.overrides.groupChain(id)
 		return g, true
 	}
-	if r := ui.rename; r != nil && r.group.ID == ui.group {
+	if r := ui.rename; r != nil && r.group.ID == id {
 		return r.group, true // just created: the daemon doesn't list it yet
 	}
-	ui.group, ui.rename = "", nil
+	ui.rename = nil
+	for len(ui.groups) > 0 {
+		ui.groups = ui.groups[:len(ui.groups)-1]
+		if _, ok := v.overrides.group(v.openGroupID()); ok {
+			break
+		}
+	}
+	ui.start = 0
 	ui.selected = clampIndex(ui.selected, len(v.ovRows()))
-	return overrideGroup{}, false
+	return v.openGroupOf()
 }
 
 // overrideRow is one row of the list popup: a group, or a rule.
 type overrideRow struct {
-	group *overrideGroup // a group row; nil for a rule row
-	count int            // a group row: how many rules it holds
-	rule  int            // a rule row: its index in Rules
+	group  *overrideGroup // a group row; nil for a rule row
+	count  int            // a group row: how many rules it holds itself
+	groups int            // a group row: how many groups are directly inside it
+	rule   int            // a rule row: its index in Rules
 }
 
 // groupRename is a group whose name is being typed in the list popup.
@@ -184,39 +211,26 @@ type groupRename struct {
 	name  textInput
 }
 
-// overrideRows is the list popup's rows. With no group open: each group (whose rules are in its
-// own popup), then the rules in no group. With a group open: that group's rules. pending is a
-// group just created that the state doesn't list yet; it is shown after the others, where the
-// daemon puts it. With no groups (an old daemon) this is the rules as they come.
+// overrideRows is the list popup's rows: the groups directly in the open group (each with its
+// contents in its own popup), then the open group's own rules. With no group open, these are the
+// top-level groups and the rules in no group. pending is a group just created that the state
+// doesn't list yet; it is shown after its siblings, where the daemon puts it. With no groups (an
+// old daemon) this is the rules as they come.
 func overrideRows(s overridesState, open string, pending *overrideGroup) []overrideRow {
-	groups := s.Groups
 	if pending != nil {
 		if _, ok := s.group(pending.ID); !ok {
-			groups = append(append([]overrideGroup(nil), groups...), *pending)
-		}
-	}
-	inGroup := map[string][]int{}
-	var loose []int
-	for i, r := range s.Rules {
-		if id := s.groupOf(r); id != "" {
-			inGroup[id] = append(inGroup[id], i)
-		} else {
-			loose = append(loose, i)
+			s.Groups = append(append([]overrideGroup(nil), s.Groups...), *pending)
 		}
 	}
 	var rows []overrideRow
-	if open != "" {
-		for _, n := range inGroup[open] {
-			rows = append(rows, overrideRow{rule: n})
+	for _, g := range s.childGroups(open) {
+		g := g
+		rows = append(rows, overrideRow{group: &g, count: s.groupRuleCount(g.ID), groups: len(s.childGroups(g.ID)), rule: -1})
+	}
+	for i, r := range s.Rules {
+		if s.groupOf(r) == open {
+			rows = append(rows, overrideRow{rule: i})
 		}
-		return rows
-	}
-	for i := range groups {
-		g := groups[i]
-		rows = append(rows, overrideRow{group: &g, count: len(inGroup[g.ID]), rule: -1})
-	}
-	for _, n := range loose {
-		rows = append(rows, overrideRow{rule: n})
 	}
 	return rows
 }
@@ -231,7 +245,7 @@ func (v *netViewer) rowsOf(s overridesState) []overrideRow {
 	if r := v.ovui.rename; r != nil {
 		pending = &r.group
 	}
-	return overrideRows(s, v.ovui.group, pending)
+	return overrideRows(s, v.openGroupID(), pending)
 }
 
 // selectID selects the row of a group or rule in the list as it will stand in s, the state an
@@ -353,7 +367,10 @@ func (v *netViewer) openGroupMenu(g overrideGroup, x, y int) {
 	if v.canMoveGroup(g.ID, 1) {
 		items = append(items, menuItem{"Move down", func() { v.moveGroup(g.ID, 1) }})
 	}
-	items = append(items, menuItem{}, menuItem{"Delete group", func() { v.removeGroup(g.ID) }})
+	if len(v.groupParentTargets(g.ID)) > 0 || v.overrides.parentOf(g.ID) != "" {
+		items = append(items, menuItem{"Move to group", func() { v.openGroupParentPicker(g, x, y) }})
+	}
+	items = append(items, menuItem{}, menuItem{"Delete group", func() { v.confirmRemoveGroup(g, x, y) }})
 	v.ovui.menu = &popupMenu{x: x, y: y, items: items}
 }
 
@@ -400,9 +417,11 @@ func (v *netViewer) toggleGroup(g overrideGroup) {
 	}
 }
 
-// newGroup creates a group at the end of the list, selects it and starts renaming it.
+// newGroup creates a group after the other groups of the open popup (inside the open group, or at
+// the top level), selects it and starts renaming it.
 func (v *netViewer) newGroup() {
 	g := newOverrideGroup("Untitled group")
+	g.ParentID = v.openGroupID()
 	v.ruleCall("overrides.saveGroup", map[string]any{"group": g})
 	v.startRename(g)
 	v.selectID(v.overrides, g.ID)
@@ -443,36 +462,152 @@ func (v *netViewer) renameKey(k []byte) {
 	}
 }
 
+// confirmRemoveGroup deletes a group. A group with rules or groups in it asks first, in a menu at
+// a cell, because the daemon deletes them with it.
+func (v *netViewer) confirmRemoveGroup(g overrideGroup, x, y int) {
+	if v.overrides.groupRuleCount(g.ID) == 0 && len(v.overrides.childGroups(g.ID)) == 0 {
+		v.removeGroup(g.ID)
+		return
+	}
+	menu := &popupMenu{x: x, y: y, items: []menuItem{
+		{"Delete “" + sanitize(g.displayName()) + "”?", nil},
+		{"This also deletes the overrides and groups inside it.", nil},
+		{},
+		{"Delete group", func() { v.removeGroup(g.ID) }},
+		{"Cancel", func() {}},
+	}}
+	menu.move(1) // off the headings, onto Delete group
+	v.ovui.menu = menu
+}
+
+// removeGroup deletes a group, the groups inside it and all their rules. An open popup of any of
+// them closes, back to the popup the group is listed in.
 func (v *netViewer) removeGroup(id string) {
+	ui := &v.ovui
 	v.ruleCall("overrides.removeGroup", map[string]any{"id": id})
-	if v.ovui.group == id {
-		v.closeGroup()
-	}
-	v.ovui.selected = clampIndex(v.ovui.selected, len(v.ovRows())-1)
-}
-
-// canMoveGroup is whether a group has a neighbour to swap with that way.
-func (v *netViewer) canMoveGroup(id string, offset int) bool {
-	for i, g := range v.overrides.Groups {
-		if g.ID == id {
-			return i+offset >= 0 && i+offset < len(v.overrides.Groups)
-		}
-	}
-	return false
-}
-
-// moveGroup moves a group up or down, and the selection with it.
-func (v *netViewer) moveGroup(id string, offset int) {
-	v.ruleCall("overrides.moveGroup", map[string]any{"id": id, "offset": offset})
-	next := v.overrides
-	next.Groups = append([]overrideGroup(nil), next.Groups...)
-	for i := range next.Groups {
-		if j := i + offset; next.Groups[i].ID == id && j >= 0 && j < len(next.Groups) {
-			next.Groups[i], next.Groups[j] = next.Groups[j], next.Groups[i]
+	for i, open := range ui.groups {
+		if open == id {
+			ui.groups = ui.groups[:i+1]
+			v.closeGroup()
 			break
 		}
 	}
+	ui.selected = clampIndex(ui.selected, len(v.ovRows())-1)
+}
+
+// siblingIndex is a group's place among the groups in the same group, and those siblings.
+func (v *netViewer) siblingIndex(id string) (int, []overrideGroup) {
+	siblings := v.overrides.childGroups(v.overrides.parentOf(id))
+	for i, g := range siblings {
+		if g.ID == id {
+			return i, siblings
+		}
+	}
+	return -1, siblings
+}
+
+// canMoveGroup is whether a group has a sibling to swap with that way: the daemon moves a group
+// only among the groups in the same group.
+func (v *netViewer) canMoveGroup(id string, offset int) bool {
+	i, siblings := v.siblingIndex(id)
+	return i >= 0 && i+offset >= 0 && i+offset < len(siblings)
+}
+
+// moveGroup moves a group up or down among its siblings, and the selection with it.
+func (v *netViewer) moveGroup(id string, offset int) {
+	v.ruleCall("overrides.moveGroup", map[string]any{"id": id, "offset": offset})
+	i, siblings := v.siblingIndex(id)
+	if i < 0 || i+offset < 0 || i+offset >= len(siblings) {
+		return
+	}
+	// Swapping the two siblings in the list swaps them among their siblings, which is all the rows
+	// look at.
+	other := siblings[i+offset].ID
+	next := v.overrides
+	next.Groups = append([]overrideGroup(nil), next.Groups...)
+	a, b := -1, -1
+	for k, g := range next.Groups {
+		switch g.ID {
+		case id:
+			a = k
+		case other:
+			b = k
+		}
+	}
+	if a >= 0 && b >= 0 {
+		next.Groups[a], next.Groups[b] = next.Groups[b], next.Groups[a]
+	}
 	v.selectID(next, id)
+}
+
+// groupParentTargets is the groups a group can move into: every group but itself, the groups
+// inside it, and the group it is in now.
+func (v *netViewer) groupParentTargets(id string) []overrideGroup {
+	s := v.overrides
+	skip := s.descendants(id)
+	skip[id] = true
+	if parent := s.parentOf(id); parent != "" {
+		skip[parent] = true
+	}
+	var out []overrideGroup
+	for _, g := range s.Groups {
+		if !skip[g.ID] {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// openGroupParentPicker lists where a group can go, under a heading: the groups it can move into,
+// by path, and Top level when it is in a group.
+func (v *netViewer) openGroupParentPicker(g overrideGroup, x, y int) {
+	targets := v.groupParentTargets(g.ID)
+	inGroup := v.overrides.parentOf(g.ID) != ""
+	if len(targets) == 0 && !inGroup {
+		return
+	}
+	items := []menuItem{{"Move to group", nil}}
+	for _, t := range targets {
+		id := t.ID
+		items = append(items, menuItem{sanitize(v.overrides.groupPath(id)), func() { v.setGroupParent(g, id) }})
+	}
+	if inGroup {
+		items = append(items, menuItem{}, menuItem{"Top level", func() { v.setGroupParent(g, "") }})
+	}
+	menu := &popupMenu{x: x, y: y, items: items}
+	menu.move(1) // off the heading, onto the first place
+	v.ovui.menu = menu
+}
+
+// setGroupParent moves a group, with everything in it, to the end of another group's groups, or
+// of the top-level groups for "". The selection follows it when it stays in this popup.
+func (v *netViewer) setGroupParent(g overrideGroup, parent string) {
+	params := map[string]any{"id": g.ID}
+	if parent != "" {
+		params["parent"] = parent
+	}
+	v.ruleCall("overrides.setGroupParent", params)
+	next := v.overrides
+	next.Groups = nil
+	var moved []overrideGroup
+	inside := v.overrides.descendants(g.ID)
+	for _, other := range v.overrides.Groups {
+		switch {
+		case other.ID == g.ID:
+			other.ParentID = parent
+			moved = append([]overrideGroup{other}, moved...)
+		case inside[other.ID]:
+			moved = append(moved, other)
+		default:
+			next.Groups = append(next.Groups, other)
+		}
+	}
+	next.Groups = append(next.Groups, moved...)
+	before := len(v.ovRows())
+	v.selectID(next, g.ID)
+	if len(overrideRows(next, v.openGroupID(), nil)) < before {
+		v.ovui.selected = clampIndex(v.ovui.selected, before-1) // it left this popup
+	}
 }
 
 // groupTargets is how many places the picker offers a rule: the groups it isn't in, and No group
@@ -484,7 +619,8 @@ func (v *netViewer) groupTargets(r overrideRule) int {
 	return len(v.overrides.Groups)
 }
 
-// openGroupPicker lists where a rule can go, under a heading: the other groups, and No group.
+// openGroupPicker lists where a rule can go, under a heading: every other group, by path, and No
+// group.
 func (v *netViewer) openGroupPicker(r overrideRule, x, y int) {
 	if v.groupTargets(r) == 0 {
 		return
@@ -493,7 +629,8 @@ func (v *netViewer) openGroupPicker(r overrideRule, x, y int) {
 	items := []menuItem{{"Move to group", nil}}
 	for _, g := range v.overrides.Groups {
 		if g.ID != current {
-			items = append(items, menuItem{sanitize(g.displayName()), func() { v.setGroup(r, g.ID) }})
+			id := g.ID
+			items = append(items, menuItem{sanitize(v.overrides.groupPath(id)), func() { v.setGroup(r, id) }})
 		}
 	}
 	if current != "" {
@@ -604,7 +741,7 @@ func (v *netViewer) overridesKey(k []byte) {
 	case len(k) != 1:
 	case k[0] == 'n':
 		v.newOverride()
-	case k[0] == 'N' && v.overrides.HasGroups && !inGroup:
+	case k[0] == 'N' && v.overrides.HasGroups:
 		v.newGroup()
 	case k[0] == 'm' && inGroup:
 		v.toggleGroup(open) // the switch at the top of a group's popup is the group's
@@ -619,7 +756,7 @@ func (v *netViewer) overridesKey(k []byte) {
 		v.toggleRow(row)
 	case k[0] == 'x' || k[0] == 0x7f || k[0] == 0x08: // x or Backspace
 		if group {
-			v.removeGroup(row.group.ID)
+			v.confirmRemoveGroup(*row.group, ui.left+6, ui.top+ui.selRow+2)
 			break
 		}
 		v.ruleCall("overrides.remove", map[string]any{"id": rules[row.rule].ID})
@@ -630,6 +767,8 @@ func (v *netViewer) overridesKey(k []byte) {
 		v.moveGroup(row.group.ID, -1)
 	case group && k[0] == 'J' && v.canMoveGroup(row.group.ID, 1):
 		v.moveGroup(row.group.ID, 1)
+	case group && k[0] == 'g':
+		v.openGroupParentPicker(*row.group, ui.left+6, ui.top+ui.selRow+2)
 	case group:
 	case k[0] == 'd':
 		v.ruleCall("overrides.duplicate", map[string]any{"id": rules[row.rule].ID})
@@ -800,12 +939,18 @@ func (v *netViewer) listBox(rows, cols int) *popupBox {
 	return b
 }
 
-// groupBox is a group's own popup, under the group's name: its switch (or the input renaming
-// it), its rules in precedence order, how they stand on this capture, and the group's actions.
-// Esc goes back to the list of everything.
+// groupBox is a group's own popup, under the group's path: its switch (or the input renaming it),
+// the groups inside it, its rules in precedence order, how they stand on this capture, and the
+// group's actions. Esc goes back to the popup it was opened from.
 func (v *netViewer) groupBox(g overrideGroup, w, rows int) *popupBox {
 	ui := &v.ovui
-	b := newPopupBox(clip(sanitize(g.displayName()), w-8), w)
+	// The path of the groups above it, then this group's own name, which may be newer than
+	// the daemon's list (just created or renamed).
+	title := g.displayName()
+	if parent := v.overrides.groupPath(v.overrides.parentOf(g.ID)); parent != "" {
+		title = parent + " / " + title
+	}
+	b := newPopupBox(clip(sanitize(title), w-8), w)
 	b.closeRow(v.closeGroup)
 	ui.ruleRows = map[int]int{}
 
@@ -813,8 +958,11 @@ func (v *netViewer) groupBox(g overrideGroup, w, rows int) *popupBox {
 		b.add(renderField(&r.name, "Untitled group", true, b.inner, sgrUnder))
 	} else {
 		label, style := "Group: ON", ""
-		if !g.Enabled {
+		switch {
+		case !g.Enabled:
 			label, style = "Group: OFF", sgrYellow
+		case !v.overrides.groupOn(g.ID):
+			label, style = "Group: ON (a group it is in is off)", sgrYellow
 		}
 		b.hit(0, toggleCells+cellWidth(label), func(int) { v.toggleGroup(g) })
 		b.add(toggleSwitch(g.Enabled, !v.overrides.MasterEnabled) + " " + style + clip(label, b.inner-toggleCells-1) + sgrReset)
@@ -831,10 +979,15 @@ func (v *netViewer) groupBox(g overrideGroup, w, rows int) *popupBox {
 	}
 	v.drawRows(b, list, rows)
 	v.drawStatus(b)
+	// The delete confirmation opens over the footer, which can wrap onto more rows in a narrow pane.
+	footerRow := len(b.rows)
 	b.buttonRows([]footerButton{
 		{label: " New override ", style: sgrBold + sgrRev, act: v.newOverride},
+		{gap: "  ", label: " New group ", style: sgrRev, act: v.newGroup},
 		{gap: "  ", label: " Rename group ", style: sgrRev, act: func() { v.startRename(g) }},
-		{gap: "  ", label: " Delete group ", style: sgrRev, act: func() { v.removeGroup(g.ID) }},
+		{gap: "  ", label: " Delete group ", style: sgrRev, act: func() {
+			v.confirmRemoveGroup(g, ui.left+3, ui.top+footerRow+1)
+		}},
 		{gap: "   ", label: "Show log", style: sgrUnder, act: showLog},
 	})
 	v.drawActivity(b)
@@ -876,7 +1029,7 @@ func (v *netViewer) drawRows(b *popupBox, list []overrideRow, rows int) {
 			ui.selRow = len(b.rows)
 		}
 		if list[i].group != nil {
-			v.groupRow(b, *list[i].group, list[i].count, n)
+			v.groupRow(b, *list[i].group, list[i].count, list[i].groups, n)
 			continue
 		}
 		ri := list[i].rule
@@ -934,17 +1087,23 @@ func (v *netViewer) drawRows(b *popupBox, list []overrideRow, rows int) {
 }
 
 // groupRow draws a group's row and its padding row: a marker, the name (or the input renaming
-// it), how many rules it holds and its switch. A click on the name opens the group's popup; a
+// it), how many rules it holds (and how many groups, when it holds any) and its switch. A click on the name opens the group's popup; a
 // click on the switch turns it on or off.
-func (v *netViewer) groupRow(b *popupBox, g overrideGroup, count, n int) {
+func (v *netViewer) groupRow(b *popupBox, g overrideGroup, count, groups, n int) {
 	ui := &v.ovui
 	const switchW = toggleCells + 2
 	marker := "▸"
 	countText := fmt.Sprintf("(%d)", count)
+	switch {
+	case groups == 1:
+		countText = fmt.Sprintf("(%d · 1 group)", count)
+	case groups > 1:
+		countText = fmt.Sprintf("(%d · %d groups)", count, groups)
+	}
 	nameW := b.inner - 4 - cellWidth(countText) - 2 - switchW // the indent and marker, the gaps and the switch
 	nameStyle := sgrBold
-	if !g.Enabled || !v.overrides.MasterEnabled {
-		nameStyle = tertiaryStyle
+	if !v.overrides.groupOn(g.ID) || !v.overrides.MasterEnabled {
+		nameStyle = tertiaryStyle // off, or in a group that is off
 	}
 	name := nameStyle + fit(sanitize(g.displayName()), nameW) + sgrReset
 	if r := ui.rename; r != nil && r.group.ID == g.ID {

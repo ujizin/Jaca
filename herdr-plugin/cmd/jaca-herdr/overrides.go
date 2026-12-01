@@ -436,12 +436,15 @@ func (r *overrideRule) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// overrideGroup mirrors OverrideGroup: a folder of rules, with a switch over all of them. ID is
-// an uppercase UUID; CreatedAt is kept as the daemon's text, as a rule's is.
+// overrideGroup mirrors OverrideGroup: a folder of rules and other groups, with a switch over all
+// of them. ID is an uppercase UUID; CreatedAt is kept as the daemon's text, as a rule's is.
+// ParentID is the uppercase UUID of the group it is in, "" at the top level. It goes back on save
+// so the struct round-trips, but the daemon keeps the parent of a group that already exists.
 type overrideGroup struct {
 	ID, Name  string
 	Enabled   bool
 	CreatedAt string
+	ParentID  string
 }
 
 // newOverrideGroup is a new group: a new id, enabled, created now.
@@ -467,7 +470,8 @@ func (g overrideGroup) MarshalJSON() ([]byte, error) {
 		Name      string `json:"name"`
 		Enabled   bool   `json:"enabled"`
 		CreatedAt string `json:"createdAt"`
-	}{g.ID, g.Name, g.Enabled, created})
+		ParentID  string `json:"parentID,omitempty"`
+	}{g.ID, g.Name, g.Enabled, created, g.ParentID})
 }
 
 // UnmarshalJSON requires only the id, as the rule's does.
@@ -477,6 +481,7 @@ func (g *overrideGroup) UnmarshalJSON(data []byte) error {
 		Name      *string
 		Enabled   *bool
 		CreatedAt json.RawMessage
+		ParentID  *string
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -489,6 +494,10 @@ func (g *overrideGroup) UnmarshalJSON(data []byte) error {
 		Name:      stringOr(raw.Name, ""),
 		Enabled:   raw.Enabled == nil || *raw.Enabled,
 		CreatedAt: decodeWireDate(raw.CreatedAt),
+	}
+	// A parent id that is no UUID names no group: the group is at the top level, not lost.
+	if id := stringOr(raw.ParentID, ""); isUUID(id) {
+		g.ParentID = strings.ToUpper(id)
 	}
 	return nil
 }
@@ -613,8 +622,10 @@ type overrideArming = struct {
 }
 
 // overridesState mirrors OverridesState, the value on overrides.state. HitCounts and LastHitAt
-// are keyed by rule id; LastHitAt holds the daemon's ISO-8601 text. Groups are in display order,
-// and Rules arrive in display and precedence order: group by group, then the ungrouped rules.
+// are keyed by rule id; LastHitAt holds the daemon's ISO-8601 text. Groups are in display order:
+// a group, then the groups inside it, each subtree in sibling order. Rules arrive in precedence
+// order: for each group, the rules of the groups inside it first, then its own; the ungrouped
+// rules last.
 // HasGroups is whether the daemon sent groups at all: one from before groups sends none, and
 // the pane then offers no group actions.
 type overridesState struct {
@@ -738,18 +749,131 @@ func (s overridesState) groupOf(r overrideRule) string {
 	return ""
 }
 
-// ruleOn is whether a rule is switched on: its own switch and its group's. The master switch is
-// left to the caller, which often reports it apart.
-func (s overridesState) ruleOn(r overrideRule) bool {
-	if !r.Enabled {
-		return false
+// groupParents maps each listed group's id to the id of the group it is in, "" for the top level.
+// A parent that is not listed is the top level. So is the parent of a group whose chain of
+// parents leads back to itself, so the groups always form a tree and no walk up it can loop.
+func (s overridesState) groupParents() map[string]string {
+	raw := make(map[string]string, len(s.Groups))
+	for _, g := range s.Groups {
+		raw[g.ID] = g.ParentID
 	}
-	g, ok := s.group(r.GroupID)
-	return !ok || g.Enabled
+	out := make(map[string]string, len(raw))
+	for id, parent := range raw {
+		out[id] = ""
+		if _, ok := raw[parent]; !ok {
+			continue
+		}
+		// Walk up until the chain ends, comes back to this group (a cycle it is in), or comes back
+		// to a group seen before (a cycle above it, which doesn't stop it from being a child).
+		seen := map[string]bool{}
+		cycle := false
+		for at := parent; at != ""; {
+			if at == id {
+				cycle = true
+				break
+			}
+			if seen[at] {
+				break
+			}
+			seen[at] = true
+			next, ok := raw[at]
+			if !ok {
+				break
+			}
+			at = next
+		}
+		if !cycle {
+			out[id] = parent
+		}
+	}
+	return out
+}
+
+// parentOf is the id of the group a group is in, "" at the top level or for a group not listed.
+func (s overridesState) parentOf(id string) string {
+	return s.groupParents()[id]
+}
+
+// childGroups is the groups directly inside a group, in sibling order; "" gives the top-level
+// groups.
+func (s overridesState) childGroups(parent string) []overrideGroup {
+	parents := s.groupParents()
+	var out []overrideGroup
+	for _, g := range s.Groups {
+		if parents[g.ID] == parent {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// groupChain is the ids of a group and the groups it is in, from the top level down to it. It is
+// empty for a group not listed.
+func (s overridesState) groupChain(id string) []string {
+	if _, ok := s.group(id); !ok {
+		return nil
+	}
+	parents := s.groupParents()
+	chain := []string{id}
+	// groupParents makes a tree, so this ends; the bound is a second guard.
+	for at := parents[id]; at != "" && len(chain) <= len(s.Groups); at = parents[at] {
+		chain = append([]string{at}, chain...)
+	}
+	return chain
+}
+
+// groupPath is the names of a group and the groups it is in, from the top level down, joined
+// with " / ".
+func (s overridesState) groupPath(id string) string {
+	var names []string
+	for _, at := range s.groupChain(id) {
+		g, _ := s.group(at)
+		names = append(names, g.displayName())
+	}
+	return strings.Join(names, " / ")
+}
+
+// descendants is the ids of every group inside a group, at any depth.
+func (s overridesState) descendants(id string) map[string]bool {
+	parents := s.groupParents()
+	children := map[string][]string{}
+	for _, g := range s.Groups {
+		if p := parents[g.ID]; p != "" {
+			children[p] = append(children[p], g.ID)
+		}
+	}
+	out := map[string]bool{}
+	queue := append([]string(nil), children[id]...)
+	for len(queue) > 0 {
+		at := queue[0]
+		queue = queue[1:]
+		if at == id || out[at] {
+			continue
+		}
+		out[at] = true
+		queue = append(queue, children[at]...)
+	}
+	return out
+}
+
+// groupOn is whether a group and every group it is in are switched on. A group not listed is on.
+func (s overridesState) groupOn(id string) bool {
+	for _, at := range s.groupChain(id) {
+		if g, _ := s.group(at); !g.Enabled {
+			return false
+		}
+	}
+	return true
+}
+
+// ruleOn is whether a rule is switched on: its own switch, its group's, and the switch of every
+// group its group is in. The master switch is left to the caller, which often reports it apart.
+func (s overridesState) ruleOn(r overrideRule) bool {
+	return r.Enabled && s.groupOn(r.GroupID)
 }
 
 // ruleApplies is whether a rule takes part in matching: the master switch, its own switch and
-// its group's are all on.
+// the switches of its group and the groups above it are all on.
 func (s overridesState) ruleApplies(r overrideRule) bool {
 	return s.MasterEnabled && s.ruleOn(r)
 }
@@ -765,7 +889,7 @@ func (s overridesState) activeRules() []overrideRule {
 	return out
 }
 
-// groupRuleCount is how many rules are in a group.
+// groupRuleCount is how many rules are directly in a group, not counting the groups inside it.
 func (s overridesState) groupRuleCount(id string) int {
 	n := 0
 	for _, r := range s.Rules {
