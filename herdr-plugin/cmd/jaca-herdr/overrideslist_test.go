@@ -262,10 +262,15 @@ func groupedViewer(t *testing.T) *netViewer {
 	return v
 }
 
-// describeRows is the list's rows as text: "Name(count)" for a group and the name for a rule.
+// describeRows is the list's rows as text: "Name(count)" for a group, "Name(count+groups g)" for a
+// group with groups in it, and the name for a rule.
 func describeRows(v *netViewer) []string {
 	var out []string
 	for _, row := range v.ovRows() {
+		if row.group != nil && row.groups > 0 {
+			out = append(out, fmt.Sprintf("%s(%d+%dg)", row.group.displayName(), row.count, row.groups))
+			continue
+		}
 		if row.group != nil {
 			out = append(out, fmt.Sprintf("%s(%d)", row.group.displayName(), row.count))
 			continue
@@ -314,8 +319,8 @@ func TestOverrideGroupPopup(t *testing.T) {
 	// Enter on Checkout opens its popup; nothing is sent and the editor stays shut.
 	v.ovui.selected = 0
 	v.overridesKey([]byte("\r"))
-	if v.focus != netOverrides || v.ovui.draft != nil || v.ovui.group != groupA {
-		t.Fatalf("Enter on a group: focus %v, group %q", v.focus, v.ovui.group)
+	if v.focus != netOverrides || v.ovui.draft != nil || v.openGroupID() != groupA {
+		t.Fatalf("Enter on a group: focus %v, group %q", v.focus, v.openGroupID())
 	}
 	if got := strings.Join(describeRows(v), ","); got != "Rule 00,Rule 01" {
 		t.Errorf("group rows = %s", got)
@@ -326,7 +331,7 @@ func TestOverrideGroupPopup(t *testing.T) {
 			t.Errorf("the group popup lacks %q:\n%s", part, text)
 		}
 	}
-	if strings.Contains(text, "Rule 03") || strings.Contains(text, "New group") || strings.Contains(text, "Overrides: ON") {
+	if strings.Contains(text, "Rule 03") || strings.Contains(text, "Login") || strings.Contains(text, "Overrides: ON") {
 		t.Errorf("the group popup shows the list of everything:\n%s", text)
 	}
 	if !strings.Contains(boxText(v)[0], "Checkout") {
@@ -340,8 +345,8 @@ func TestOverrideGroupPopup(t *testing.T) {
 		t.Fatal("Enter on a rule in the group didn't edit it")
 	}
 	v.closeEditor()
-	if v.focus != netOverrides || v.ovui.group != groupA {
-		t.Errorf("after the editor: focus %v, group %q", v.focus, v.ovui.group)
+	if v.focus != netOverrides || v.openGroupID() != groupA {
+		t.Errorf("after the editor: focus %v, group %q", v.focus, v.openGroupID())
 	}
 
 	// A new override made here goes in the group.
@@ -353,8 +358,8 @@ func TestOverrideGroupPopup(t *testing.T) {
 
 	// Esc goes back to the list, with the group selected; Esc again closes the popup.
 	v.overridesKey([]byte("\x1b"))
-	if v.focus != netOverrides || v.ovui.group != "" || v.ovui.selected != 0 {
-		t.Errorf("after Esc: focus %v, group %q, selected %d", v.focus, v.ovui.group, v.ovui.selected)
+	if v.focus != netOverrides || v.openGroupID() != "" || v.ovui.selected != 0 {
+		t.Errorf("after Esc: focus %v, group %q, selected %d", v.focus, v.openGroupID(), v.ovui.selected)
 	}
 	v.overridesKey([]byte("\x1b"))
 	if v.focus != netList {
@@ -368,7 +373,7 @@ func TestOverrideGroupPopup(t *testing.T) {
 	s.Groups = s.Groups[:1]
 	v.setOverrides(s)
 	v.listBox(60, 120)
-	if v.ovui.group != "" {
+	if v.openGroupID() != "" {
 		t.Error("the popup of a group that is gone stayed open")
 	}
 }
@@ -439,7 +444,8 @@ func TestOverrideGroupActions(t *testing.T) {
 		v.overridesKey([]byte(k))
 	}
 	v.ovui.selected = 1
-	v.overridesKey([]byte("x")) // delete the group
+	v.overridesKey([]byte("x"))  // delete the group, which holds a rule: it asks first
+	v.overridesKey([]byte("\r")) // Delete group
 
 	v.ovui.selected = 2 // Rule 03, in no group
 	v.overridesKey([]byte("g"))
@@ -606,5 +612,285 @@ func TestGroupPopupClipsALongName(t *testing.T) {
 	b := v.groupBox(g, 80, 30)
 	if title := stripSGR(b.rows[0]); !strings.Contains(title, "…") || plainWidth(b.rows[0]) != 80 {
 		t.Errorf("the title row of a group with a long name is %q", title)
+	}
+}
+
+// nestedViewer is the overrides list open on Checkout > Cards > Visa and Login (empty), with
+// Rule 00 in Checkout, Rule 01 in Cards, Rule 02 in Visa and Rule 03 in no group.
+func nestedViewer(t *testing.T) *netViewer {
+	t.Helper()
+	v := overridesListViewer(t)
+	rules := v.overrides.Rules[:4]
+	for i, group := range []string{groupA, groupB, groupC, ""} {
+		rules[i].GroupID = group
+	}
+	v.setOverrides(overridesState{Rules: rules, MasterEnabled: true, HasGroups: true, Groups: []overrideGroup{
+		{ID: groupA, Name: "Checkout", Enabled: true},
+		{ID: groupB, Name: "Cards", Enabled: true, ParentID: groupA},
+		{ID: groupC, Name: "Visa", Enabled: true, ParentID: groupB},
+		{ID: groupD, Name: "Login", Enabled: true},
+	}})
+	v.openOverridesList()
+	return v
+}
+
+func ovMenuLabels(v *netViewer) string {
+	if v.ovui.menu == nil {
+		return "<no menu>"
+	}
+	var labels []string
+	for _, it := range v.ovui.menu.items {
+		labels = append(labels, it.label)
+	}
+	return strings.Join(labels, ",")
+}
+
+// A group's popup lists the groups inside it above its rules. Enter opens a child's popup over
+// its parent's, titled with its path; Esc goes back one popup at a time.
+func TestOverrideNestedGroupPopups(t *testing.T) {
+	v := nestedViewer(t)
+	if got := strings.Join(describeRows(v), ","); got != "Checkout(1+1g),Login(0),Rule 03" {
+		t.Errorf("top rows = %s", got)
+	}
+	if text := strings.Join(boxText(v), "\n"); !strings.Contains(text, "(1 · 1 group)") {
+		t.Errorf("a group with a group in it doesn't say so:\n%s", text)
+	}
+
+	v.overridesKey([]byte("\r")) // Checkout
+	if got := strings.Join(describeRows(v), ","); got != "Cards(1+1g),Rule 00" {
+		t.Errorf("Checkout rows = %s", got)
+	}
+	v.overridesKey([]byte("\r")) // Cards
+	if !reflect.DeepEqual(v.ovui.groups, []string{groupA, groupB}) {
+		t.Fatalf("stack = %v", v.ovui.groups)
+	}
+	if got := strings.Join(describeRows(v), ","); got != "Visa(1),Rule 01" {
+		t.Errorf("Cards rows = %s", got)
+	}
+	if title := boxText(v)[0]; !strings.Contains(title, "Checkout / Cards") {
+		t.Errorf("title row = %q", title)
+	}
+	text := strings.Join(boxText(v), "\n")
+	for _, part := range []string{"New override", "New group", "Rename group", "Delete group"} {
+		if !strings.Contains(text, part) {
+			t.Errorf("the group popup lacks %q", part)
+		}
+	}
+
+	// A new override made here goes in Cards.
+	v.overridesKey([]byte("n"))
+	if d := v.ovui.draft; d == nil || d.rule.GroupID != groupB {
+		t.Errorf("a new override from Cards isn't in it: %+v", v.ovui.draft)
+	}
+	v.closeEditor()
+	if v.openGroupID() != groupB {
+		t.Errorf("the editor came back to %q", v.openGroupID())
+	}
+
+	// Esc goes to Checkout with Cards selected, then to the list with Checkout selected.
+	v.ovui.selected = 1
+	v.overridesKey([]byte("\x1b"))
+	if v.openGroupID() != groupA || v.ovui.selected != 0 {
+		t.Errorf("after Esc: group %q, selected %d", v.openGroupID(), v.ovui.selected)
+	}
+	v.overridesKey([]byte("\x1b"))
+	if len(v.ovui.groups) != 0 || v.ovui.selected != 0 || v.focus != netOverrides {
+		t.Errorf("after Esc again: stack %v, selected %d", v.ovui.groups, v.ovui.selected)
+	}
+
+	// Deleted elsewhere: Cards and Visa go, and the popups go back to Checkout.
+	v.openGroup(groupA)
+	v.openGroup(groupB)
+	v.openGroup(groupC)
+	s := v.overrides
+	s.Groups = []overrideGroup{s.Groups[0], s.Groups[3]}
+	v.setOverrides(s)
+	v.listBox(60, 120)
+	if !reflect.DeepEqual(v.ovui.groups, []string{groupA}) {
+		t.Errorf("after a delete elsewhere the stack is %v", v.ovui.groups)
+	}
+
+	// Moved elsewhere: Esc follows the group's new place.
+	v = nestedViewer(t)
+	v.openGroup(groupA)
+	v.openGroup(groupB)
+	s = v.overrides
+	s.Groups[1].ParentID = groupD
+	v.setOverrides(s)
+	if title := boxText(v)[0]; !strings.Contains(title, "Login / Cards") {
+		t.Errorf("title after a move elsewhere = %q", title)
+	}
+	v.overridesKey([]byte("\x1b"))
+	if v.openGroupID() != groupD {
+		t.Errorf("Esc after a move elsewhere went to %q", v.openGroupID())
+	}
+}
+
+// A rule under a group that is off is dim, as is a group inside one; the open group says a group
+// it is in is off.
+func TestOverrideNestedGroupDimming(t *testing.T) {
+	v := nestedViewer(t)
+	s := v.overrides
+	s.Groups[0].Enabled = false // Checkout
+	v.setOverrides(s)
+	v.openGroup(groupA)
+	v.openGroup(groupB)
+	var visa, rule string
+	text := ""
+	for _, row := range v.listBox(60, 120).rows {
+		plain := sgr.ReplaceAllString(row, "")
+		text += plain + "\n"
+		switch {
+		case strings.Contains(plain, "Visa"):
+			visa = row
+		case strings.Contains(plain, "Rule 01"):
+			rule = row
+		}
+	}
+	if !strings.Contains(visa, tertiaryStyle+"Visa") {
+		t.Errorf("a group under a group that is off isn't dim: %q", visa)
+	}
+	if !strings.Contains(rule, tertiaryStyle+"Rule 01") {
+		t.Errorf("a rule under a group that is off isn't dim: %q", rule)
+	}
+	if !strings.Contains(text, "Group: ON (a group it is in is off)") {
+		t.Errorf("the popup doesn't say a group above is off:\n%s", text)
+	}
+}
+
+// The pickers: a rule can go to any other group, listed by path; a group can't go into itself,
+// a group inside it, or the group it is in.
+func TestOverrideNestedGroupPickers(t *testing.T) {
+	v := nestedViewer(t)
+	c, calls := pipeClient(t)
+	v.p.c = c
+
+	v.ovui.selected = 2 // Rule 03
+	v.overridesKey([]byte("g"))
+	if got := ovMenuLabels(v); got != "Move to group,Checkout,Checkout / Cards,Checkout / Cards / Visa,Login" {
+		t.Errorf("rule picker = %s", got)
+	}
+	v.overridesKey([]byte("\x1b"))
+
+	v.ovui.selected = 0 // Checkout, at the top level
+	v.overridesKey([]byte("g"))
+	if got := ovMenuLabels(v); got != "Move to group,Login" {
+		t.Errorf("picker for Checkout = %s", got)
+	}
+	v.overridesKey([]byte("\r")) // into Login
+
+	v.overridesKey([]byte("\r")) // open Checkout
+	v.ovui.selected = 0          // Cards
+	v.overridesKey([]byte("g"))
+	if got := ovMenuLabels(v); got != "Move to group,Login,,Top level" {
+		t.Errorf("picker for Cards = %s", got)
+	}
+	v.overridesKey([]byte("\x1b[B")) // over the separator to Top level
+	v.overridesKey([]byte("\r"))
+
+	// The right-click menu offers the same move.
+	v.openGroupMenu(v.overrides.Groups[1], 1, 1)
+	if got := ovMenuLabels(v); !strings.Contains(got, "Move to group") {
+		t.Errorf("group menu = %s", got)
+	}
+	v.ovui.menu = nil
+
+	// Visa is the only group in Cards: K and J send nothing.
+	v.openGroup(groupB)
+	v.ovui.selected = 0
+	v.overridesKey([]byte("K"))
+	v.overridesKey([]byte("J"))
+
+	want := []map[string]any{
+		{"method": "overrides.setGroupParent", "params": map[string]any{"id": groupA, "parent": groupD}},
+		{"method": "overrides.setGroupParent", "params": map[string]any{"id": groupB}},
+	}
+	got := waitCalls(t, calls, len(want))
+	for _, w := range want {
+		found := false
+		for _, c := range got {
+			if c["method"] == w["method"] && reflect.DeepEqual(c["params"], w["params"]) {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("missing call %v in %v", w, got)
+		}
+	}
+}
+
+// New group in a group's popup makes a group inside it. Deleting a group with things in it asks
+// first and says they go with it; an empty group goes at once.
+func TestOverrideNestedGroupNewAndDelete(t *testing.T) {
+	v := nestedViewer(t)
+	c, calls := pipeClient(t)
+	v.p.c = c
+
+	v.openGroup(groupA)
+	v.overridesKey([]byte("N"))
+	if v.ovui.rename == nil || v.ovui.rename.group.ParentID != groupA {
+		t.Fatalf("rename = %+v", v.ovui.rename)
+	}
+	if got := strings.Join(describeRows(v), ","); got != "Cards(1+1g),Untitled group(0),Rule 00" {
+		t.Errorf("rows with the new group = %s", got)
+	}
+	if v.ovui.selected != 1 {
+		t.Errorf("selected %d, want the new group", v.ovui.selected)
+	}
+	v.overridesKey([]byte("\x1b")) // keep the name
+	newCall := waitCalls(t, calls, 1)[0]
+	if g := newCall["params"].(map[string]any)["group"].(map[string]any); newCall["method"] != "overrides.saveGroup" || g["parentID"] != groupA {
+		t.Errorf("new group call %v", newCall)
+	}
+
+	v.ovui.selected = 0 // Cards
+	v.overridesKey([]byte("x"))
+	if got := ovMenuLabels(v); got != "Delete “Cards”?,This also deletes the overrides and groups inside it.,,Delete group,Cancel" {
+		t.Fatalf("confirm = %s", got)
+	}
+	v.overridesKey([]byte("\x1b[B")) // Cancel
+	v.overridesKey([]byte("\r"))
+	time.Sleep(50 * time.Millisecond)
+	if n := len(calls()); n != 1 {
+		t.Errorf("Cancel sent a call: %v", calls())
+	}
+	v.overridesKey([]byte("x"))
+	v.overridesKey([]byte("\r")) // Delete group
+
+	// Deleting the open group from its popup goes back to the popup it is in.
+	v.openGroup(groupB)
+	v.openGroup(groupC)
+	v.overridesKey([]byte("x")) // Rule 02 is selected: x deletes the rule, not the group
+	v.confirmRemoveGroup(v.overrides.Groups[2], 1, 1)
+	v.overridesKey([]byte("\r"))
+	if !reflect.DeepEqual(v.ovui.groups, []string{groupA, groupB}) {
+		t.Errorf("after deleting Visa the stack is %v", v.ovui.groups)
+	}
+
+	// Login is empty: x deletes it without asking.
+	v.closeOverrides()
+	v.openOverridesList()
+	v.ovui.selected = 1
+	v.overridesKey([]byte("x"))
+	if v.ovui.menu != nil {
+		t.Errorf("an empty group asked first: %s", ovMenuLabels(v))
+	}
+
+	want := map[string]bool{"removeGroup " + groupB: false, "remove": false, "removeGroup " + groupC: false, "removeGroup " + groupD: false}
+	for _, c := range waitCalls(t, calls, 5)[1:] {
+		params := c["params"].(map[string]any)
+		key := strings.TrimPrefix(c["method"].(string), "overrides.")
+		if key == "removeGroup" {
+			key += " " + params["id"].(string)
+		}
+		if _, ok := want[key]; !ok {
+			t.Errorf("unexpected call %v", c)
+		}
+		want[key] = true
+	}
+	for k, seen := range want {
+		if !seen {
+			t.Errorf("missing %s", k)
+		}
 	}
 }
