@@ -65,25 +65,48 @@ struct OverridesPopover: View {
 
     private var isEmpty: Bool { overrides.rules.isEmpty && overrides.groups.isEmpty }
 
-    /// The groups, each with its rules under it while open, then the rules in no group.
-    /// Precedence is this order, top to bottom.
+    /// What every row reads from the group tree, worked out once per render: the popover
+    /// re-renders on every override hit.
+    private struct ListContext {
+        /// Groups whose switch, and every switch above it, is on.
+        let activeGroups: Set<UUID>
+        /// Every group by its path, in display order, for the Move to group menus.
+        let groupChoices: [OverrideGroupChoice]
+    }
+
+    /// The groups as a tree, each open group with the groups inside it and then its own rules,
+    /// and the rules in no group last. Precedence is this order, top to bottom. Drag a rule or a
+    /// group onto a group row, or onto a row inside a group, to move it into that group. Drop it
+    /// on a rule in no group to move it to the top level.
     private var rulesList: some View {
-        ScrollView {
+        let rows = OverrideListRow.rows(overrides.tree, expanded: overrides.expandedGroups)
+        let groups = overrides.groups
+        let context = ListContext(
+            activeGroups: OverrideGrouping.activeGroupIDs(groups),
+            groupChoices: groups.map { OverrideGroupChoice(id: $0.id, title: OverrideGrouping.path(of: $0.id, in: groups)) })
+        return ScrollView {
             VStack(spacing: 0) {
-                ForEach(overrides.sections, id: \.group?.id) { section in
-                    if let group = section.group {
-                        groupRow(group, ruleCount: section.rules.count)
-                            .transition(.opacity.combined(with: .move(edge: .top)))
-                        if overrides.expandedGroups.contains(group.id) {
-                            if section.rules.isEmpty {
-                                emptyGroupRow
-                                    .transition(.opacity.combined(with: .move(edge: .top)))
-                            }
-                            ruleRows(section.rules, in: group)
+                ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                    VStack(spacing: 0) {
+                        if index > 0 { divider }
+                        switch row {
+                        case .group(let node, let depth, let position, let siblings):
+                            groupRow(node, depth: depth, position: position, siblings: siblings, context: context)
+                        case .rule(let rule, let depth, let position, let count):
+                            ruleRow(rule, depth: depth, position: position, count: count, context: context)
+                        case .empty(_, let depth):
+                            emptyGroupRow(depth: depth)
                         }
-                    } else {
-                        ruleRows(section.rules, in: nil)
                     }
+                    // Each row is its own drop target, so a drop lands in the group the row is
+                    // in (or, on a group row, in that group).
+                    .background(dropHighlight(dropTarget == row.id))
+                    .dropDestination(for: String.self) { items, _ in
+                        drop(items, into: row.dropParent)
+                    } isTargeted: { targeted in
+                        setDropTarget(row.id, targeted)
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             }
             // In daemon mode the edit lands later, from jacad's state, outside the button's
@@ -91,6 +114,7 @@ struct OverridesPopover: View {
             .animation(.easeInOut(duration: 0.2), value: overrides.rules)
             .animation(.easeInOut(duration: 0.2), value: overrides.groups)
             .animation(.easeInOut(duration: 0.2), value: overrides.expandedGroups)
+            .animation(.easeInOut(duration: 0.15), value: dropTarget)
         }
         .frame(maxHeight: 320)
     }
@@ -99,136 +123,202 @@ struct OverridesPopover: View {
         Divider().overlay(LemonadeTheme.colors.border.borderNeutralLow)
     }
 
-    @ViewBuilder
-    private func ruleRows(_ rules: [OverrideRule], in group: OverrideGroup?) -> some View {
-        ForEach(Array(rules.enumerated()), id: \.element.id) { index, rule in
-            // Every row but the first in the list has a divider above it.
-            if group != nil || index > 0 || !overrides.groups.isEmpty { divider }
-            OverrideRuleRow(
-                rule: rule,
-                active: overrides.isActive(rule),
-                indented: group != nil,
-                hitCount: overrides.hitCount(for: rule.id),
-                diagnostic: overrides.diagnostic(for: rule.id),
-                blockedReason: blockedReason(for: rule),
-                masterEnabled: overrides.masterEnabled,
-                groups: overrides.groups,
-                onToggle: { enabled in
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        overrides.setEnabled(enabled, for: rule.id)
-                    }
-                },
-                onEdit: { onEdit(.existing(rule)) },
-                // A rule moves inside its own group; "Move to group" takes it to another.
-                onMoveUp: index > 0 ? {
-                    withAnimation(.easeInOut(duration: 0.2)) { overrides.move(rule.id, by: -1) }
-                } : nil,
-                onMoveDown: index < rules.count - 1 ? {
-                    withAnimation(.easeInOut(duration: 0.2)) { overrides.move(rule.id, by: 1) }
-                } : nil,
-                onMoveToGroup: { groupID in
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        if let groupID { overrides.expandedGroups.insert(groupID) }
-                        overrides.setGroup(groupID, for: rule.id)
-                    }
-                },
-                onDuplicate: { overrides.duplicate(rule.id) },
-                onDelete: {
-                    withAnimation(.easeInOut(duration: 0.28)) { overrides.remove(rule.id) }
+    /// One rule. `position` is its place among its group's own rules, where Move up and Move
+    /// down keep it.
+    private func ruleRow(_ rule: OverrideRule, depth: Int, position: Int, count: Int,
+                         context: ListContext) -> some View {
+        let active = OverrideGrouping.isActive(rule, groups: overrides.groups, activeGroups: context.activeGroups)
+        return OverrideRuleRow(
+            rule: rule,
+            active: active,
+            depth: depth,
+            hitCount: overrides.hitCount(for: rule.id),
+            diagnostic: overrides.diagnostic(for: rule.id),
+            blockedReason: blockedReason(for: rule, active: active),
+            masterEnabled: overrides.masterEnabled,
+            groupChoices: context.groupChoices,
+            onToggle: { enabled in
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    overrides.setEnabled(enabled, for: rule.id)
                 }
-            )
-            .transition(.opacity.combined(with: .move(edge: .top)))
+            },
+            onEdit: { onEdit(.existing(rule)) },
+            // A rule moves inside its own group; "Move to group" takes it to another.
+            onMoveUp: position > 0 ? {
+                withAnimation(.easeInOut(duration: 0.2)) { overrides.move(rule.id, by: -1) }
+            } : nil,
+            onMoveDown: position < count - 1 ? {
+                withAnimation(.easeInOut(duration: 0.2)) { overrides.move(rule.id, by: 1) }
+            } : nil,
+            onMoveToGroup: { groupID in moveRule(rule.id, to: groupID) },
+            onDuplicate: { overrides.duplicate(rule.id) },
+            onDelete: {
+                withAnimation(.easeInOut(duration: 0.28)) { overrides.remove(rule.id) }
+            }
+        )
+        .draggable(OverrideDragItem.rule(rule.id).text) {
+            dragPreview(rule.displayName, systemImage: "bolt")
         }
     }
 
     // MARK: - Groups
 
     /// One group. Like a rule row, **no whole-row tap gesture**: the chevron and name are one
-    /// button, which opens or closes the group, and the switch is a sibling.
-    private func groupRow(_ group: OverrideGroup, ruleCount: Int) -> some View {
+    /// button, which opens or closes the group, and the switch is a sibling. `position` is its
+    /// place among the groups with the same parent.
+    private func groupRow(_ node: OverrideGrouping.Node, depth: Int, position: Int, siblings: Int,
+                          context: ListContext) -> some View {
+        let group = node.group
         let expanded = overrides.expandedGroups.contains(group.id)
-        let index = overrides.groups.firstIndex { $0.id == group.id } ?? 0
+        let hasContent = !node.rules.isEmpty || !node.children.isEmpty
         return VStack(spacing: 0) {
-            if index > 0 { divider }
-            HStack(spacing: LemonadeTheme.spaces.spacing200) {
-                if renamingGroupID == group.id {
-                    // Outside the button, so a click in the field doesn't close the group.
+            groupHeader(node, depth: depth, position: position, siblings: siblings, context: context,
+                        expanded: expanded, hasContent: hasContent)
+            if pendingDeleteGroupID == group.id {
+                deleteConfirmation(group, depth: depth)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: pendingDeleteGroupID)
+    }
+
+    private func groupHeader(_ node: OverrideGrouping.Node, depth: Int, position: Int, siblings: Int,
+                             context: ListContext, expanded: Bool, hasContent: Bool) -> some View {
+        let group = node.group
+        return HStack(spacing: LemonadeTheme.spaces.spacing200) {
+            if renamingGroupID == group.id {
+                // Outside the button, so a click in the field doesn't close the group.
+                HStack(spacing: 6) {
+                    groupIcons(expanded: expanded)
+                    TextField("Group name", text: $groupName)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12, weight: .medium))
+                        .focused($groupNameFocused)
+                        .onSubmit { commitRename() }
+                        .onExitCommand { renamingGroupID = nil }
+                        .onChange(of: groupNameFocused) { _, focused in
+                            if !focused { commitRename() }
+                        }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) { toggleExpanded(group.id) }
+                } label: {
                     HStack(spacing: 6) {
                         groupIcons(expanded: expanded)
-                        TextField("Group name", text: $groupName)
-                            .textFieldStyle(.plain)
+                        Text(group.name.isEmpty ? "Untitled group" : group.name)
                             .font(.system(size: 12, weight: .medium))
-                            .focused($groupNameFocused)
-                            .onSubmit { commitRename() }
-                            .onExitCommand { renamingGroupID = nil }
-                            .onChange(of: groupNameFocused) { _, focused in
-                                if !focused { commitRename() }
-                            }
+                            .foregroundStyle(LemonadeTheme.colors.content.contentPrimary)
+                            .lineLimit(1)
+                        Text("\(node.ruleCount)")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(LemonadeTheme.colors.content.contentTertiary)
+                            .contentTransition(.numericText())
+                            .help("Overrides in this group and in the groups inside it")
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) { toggleExpanded(group.id) }
-                    } label: {
-                        HStack(spacing: 6) {
-                            groupIcons(expanded: expanded)
-                            Text(group.name.isEmpty ? "Untitled group" : group.name)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(LemonadeTheme.colors.content.contentPrimary)
-                                .lineLimit(1)
-                            Text("\(ruleCount)")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(LemonadeTheme.colors.content.contentTertiary)
-                                .contentTransition(.numericText())
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(expanded ? "Hide the overrides in this group" : "Show the overrides in this group")
+                    .contentShape(Rectangle())
                 }
-
-                LemonadeUi.Switch(checked: group.enabled,
-                                  onCheckedChange: { enabled in
-                                      withAnimation(.easeInOut(duration: 0.2)) {
-                                          overrides.setEnabled(enabled, forGroup: group.id)
-                                      }
-                                  },
-                                  enabled: overrides.masterEnabled)
-                    .help(group.enabled
-                          ? "Turn off every override in this group"
-                          : "Turn on this group's overrides")
+                .buttonStyle(.plain)
+                .help(expanded ? "Hide the overrides in this group" : "Show the overrides in this group")
             }
-            .padding(.horizontal, LemonadeTheme.spaces.spacing300)
-            .padding(.vertical, LemonadeTheme.spaces.spacing200)
-            .opacity(group.enabled && overrides.masterEnabled ? 1 : 0.45)
-            .animation(.easeInOut(duration: 0.2), value: expanded)
-            .animation(.easeInOut(duration: 0.2), value: group.enabled)
-            .contextMenu {
-                Button("Rename group…") { startRename(group) }
-                Button("New override in group") {
-                    var rule = OverrideEditorSheet.blankRule(seedHost: seedHost)
-                    rule.groupID = group.id
-                    overrides.expandedGroups.insert(group.id)
-                    onEdit(.new(rule))
+
+            LemonadeUi.Switch(checked: group.enabled,
+                              onCheckedChange: { enabled in
+                                  withAnimation(.easeInOut(duration: 0.2)) {
+                                      overrides.setEnabled(enabled, forGroup: group.id)
+                                  }
+                              },
+                              enabled: overrides.masterEnabled)
+                .help(group.enabled
+                      ? "Turn off every override in this group"
+                      : "Turn on this group's overrides")
+        }
+        .padding(.leading, LemonadeTheme.spaces.spacing300 + OverrideRuleRow.indent(depth))
+        .padding(.trailing, LemonadeTheme.spaces.spacing300)
+        .padding(.vertical, LemonadeTheme.spaces.spacing200)
+        .opacity(context.activeGroups.contains(group.id) && overrides.masterEnabled ? 1 : 0.45)
+        .animation(.easeInOut(duration: 0.2), value: expanded)
+        .animation(.easeInOut(duration: 0.2), value: group.enabled)
+        .draggable(OverrideDragItem.group(group.id).text) {
+            dragPreview(group.name.isEmpty ? "Untitled group" : group.name, systemImage: "folder")
+        }
+        .contextMenu {
+            Button("Rename group…") { startRename(group) }
+            Button("New override in group") {
+                var rule = OverrideEditorSheet.blankRule(seedHost: seedHost)
+                rule.groupID = group.id
+                overrides.expandedGroups.insert(group.id)
+                onEdit(.new(rule))
+            }
+            Button("New group in group") { newGroup(in: group.id) }
+            if position > 0 {
+                Button("Move up") {
+                    withAnimation(.easeInOut(duration: 0.2)) { overrides.moveGroup(group.id, by: -1) }
                 }
-                if index > 0 {
-                    Button("Move up") {
-                        withAnimation(.easeInOut(duration: 0.2)) { overrides.moveGroup(group.id, by: -1) }
-                    }
+            }
+            if position < siblings - 1 {
+                Button("Move down") {
+                    withAnimation(.easeInOut(duration: 0.2)) { overrides.moveGroup(group.id, by: 1) }
                 }
-                if index < overrides.groups.count - 1 {
-                    Button("Move down") {
-                        withAnimation(.easeInOut(duration: 0.2)) { overrides.moveGroup(group.id, by: 1) }
-                    }
+            }
+            groupParentMenu(group, choices: context.groupChoices)
+            Divider()
+            // Like a directory: the groups and overrides inside it go too, so a group with
+            // something in it asks first.
+            Button(hasContent ? "Delete group and everything in it…" : "Delete group", role: .destructive) {
+                if hasContent {
+                    pendingDeleteGroupID = group.id
+                } else {
+                    deleteGroup(group.id)
                 }
-                Divider()
-                // Its overrides stay, in no group.
-                Button("Delete group", role: .destructive) {
-                    withAnimation(.easeInOut(duration: 0.28)) {
-                        overrides.expandedGroups.remove(group.id)
-                        overrides.removeGroup(group.id)
-                    }
+            }
+        }
+    }
+
+    /// Asks before a group with something in it is deleted. Inline, not an alert: a sheet or
+    /// alert on the popover's window misbehaves when the main window takes the click.
+    private func deleteConfirmation(_ group: OverrideGroup, depth: Int) -> some View {
+        HStack(spacing: LemonadeTheme.spaces.spacing200) {
+            LemonadeUi.Text("Delete “\(group.name.isEmpty ? "Untitled group" : group.name)” and everything in it?",
+                            textStyle: LemonadeTypography.shared.bodyXSmallRegular,
+                            color: LemonadeTheme.colors.content.contentCritical, maxLines: 2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            LemonadeUi.Button(label: "Cancel", onClick: { pendingDeleteGroupID = nil },
+                              variant: .neutral, type: .subtle, size: .small)
+            LemonadeUi.Button(label: "Delete", onClick: { deleteGroup(group.id) },
+                              variant: .critical, type: .subtle, size: .small)
+        }
+        .padding(.leading, LemonadeTheme.spaces.spacing300 + OverrideRuleRow.indent(depth))
+        .padding(.trailing, LemonadeTheme.spaces.spacing300)
+        .padding(.bottom, LemonadeTheme.spaces.spacing200)
+    }
+
+    private func deleteGroup(_ id: UUID) {
+        pendingDeleteGroupID = nil
+        withAnimation(.easeInOut(duration: 0.28)) {
+            overrides.expandedGroups.subtract(OverrideGrouping.descendants(of: id, in: overrides.groups).union([id]))
+            overrides.removeGroup(id)
+        }
+    }
+
+    /// Moves a group into another group, or to the top level. Leaves out the group itself and
+    /// the groups inside it.
+    @ViewBuilder
+    private func groupParentMenu(_ group: OverrideGroup, choices: [OverrideGroupChoice]) -> some View {
+        let targets = choices.filter {
+            OverrideGrouping.canMove(group.id, into: $0.id, groups: overrides.groups)
+        }
+        if !targets.isEmpty || group.parentID != nil {
+            Menu("Move to group") {
+                ForEach(targets) { target in
+                    Button(target.title) { moveGroup(group.id, to: target.id) }
+                        .disabled(target.id == group.parentID)
+                }
+                if group.parentID != nil {
+                    if !targets.isEmpty { Divider() }
+                    Button("Top level") { moveGroup(group.id, to: nil) }
                 }
             }
         }
@@ -247,17 +337,14 @@ struct OverridesPopover: View {
         }
     }
 
-    private var emptyGroupRow: some View {
-        VStack(spacing: 0) {
-            divider
-            LemonadeUi.Text("No overrides yet. Right-click an override and choose Move to group.",
-                            textStyle: LemonadeTypography.shared.bodyXSmallRegular,
-                            color: LemonadeTheme.colors.content.contentTertiary, maxLines: 2)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.leading, LemonadeTheme.spaces.spacing300 + OverrideRuleRow.indent)
-                .padding(.trailing, LemonadeTheme.spaces.spacing300)
-                .padding(.vertical, LemonadeTheme.spaces.spacing200)
-        }
+    private func emptyGroupRow(depth: Int) -> some View {
+        LemonadeUi.Text("No overrides yet. Right-click an override and choose Move to group.",
+                        textStyle: LemonadeTypography.shared.bodyXSmallRegular,
+                        color: LemonadeTheme.colors.content.contentTertiary, maxLines: 2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.leading, LemonadeTheme.spaces.spacing300 + OverrideRuleRow.indent(depth))
+            .padding(.trailing, LemonadeTheme.spaces.spacing300)
+            .padding(.vertical, LemonadeTheme.spaces.spacing200)
     }
 
     private func toggleExpanded(_ id: UUID) {
@@ -268,13 +355,90 @@ struct OverridesPopover: View {
         }
     }
 
-    private func newGroup() {
-        let group = OverrideGroup(name: "Untitled group")
+    /// Makes a group at the end of `parent`'s groups (nil: the top level), and opens its name
+    /// for typing.
+    private func newGroup(in parent: UUID? = nil) {
+        let group = OverrideGroup(name: "Untitled group", parentID: parent)
         withAnimation(.easeInOut(duration: 0.2)) {
+            reveal(parent)
             overrides.expandedGroups.insert(group.id)
             overrides.saveGroup(group)
         }
         startRename(group)
+    }
+
+    private func moveRule(_ id: UUID, to groupID: UUID?) {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            reveal(groupID)
+            overrides.setGroup(groupID, for: id)
+        }
+    }
+
+    private func moveGroup(_ id: UUID, to parent: UUID?) {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            reveal(parent)
+            overrides.setGroupParent(parent, for: id)
+        }
+    }
+
+    /// Opens a group and every group above it, so what moves into it stays in sight.
+    private func reveal(_ id: UUID?) {
+        guard let id else { return }
+        overrides.expandedGroups.insert(id)
+        overrides.expandedGroups.formUnion(OverrideGrouping.ancestors(of: id, in: overrides.groups).map(\.id))
+    }
+
+    // MARK: - Drag and drop
+
+    /// The id of the row a drag is over, which the list highlights.
+    @State private var dropTarget: String?
+
+    /// The group whose inline delete confirmation is showing.
+    @State private var pendingDeleteGroupID: UUID?
+
+    private func setDropTarget(_ target: String, _ targeted: Bool) {
+        if targeted {
+            dropTarget = target
+        } else if dropTarget == target {
+            dropTarget = nil
+        }
+    }
+
+    /// Moves each dragged rule or group into `parent` (nil: the top level). Text that names no
+    /// rule or group, a drop where the item already is, and a group dropped into itself or a
+    /// group inside it, change nothing.
+    private func drop(_ items: [String], into parent: UUID?) -> Bool {
+        dropTarget = nil
+        var moved = false
+        for item in items.compactMap(OverrideDragItem.init(text:)) {
+            switch item {
+            case .rule(let id):
+                guard let rule = overrides.rules.first(where: { $0.id == id }), rule.groupID != parent else { continue }
+                moveRule(id, to: parent)
+                moved = true
+            case .group(let id):
+                guard let group = overrides.groups.first(where: { $0.id == id }), group.parentID != parent,
+                      OverrideGrouping.canMove(id, into: parent, groups: overrides.groups) else { continue }
+                moveGroup(id, to: parent)
+                moved = true
+            }
+        }
+        return moved
+    }
+
+    private func dropHighlight(_ on: Bool) -> some View {
+        RoundedRectangle(cornerRadius: 4)
+            .fill(LemonadeTheme.colors.background.bgBrandSubtle)
+            .opacity(on ? 1 : 0)
+    }
+
+    private func dragPreview(_ title: String, systemImage: String) -> some View {
+        Label(title, systemImage: systemImage)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(LemonadeTheme.colors.content.contentPrimary)
+            .padding(.horizontal, LemonadeTheme.spaces.spacing200)
+            .padding(.vertical, LemonadeTheme.spaces.spacing100)
+            .background(LemonadeTheme.colors.background.bgDefault, in: RoundedRectangle(cornerRadius: 6))
     }
 
     private func startRename(_ group: OverrideGroup) {
@@ -327,7 +491,7 @@ struct OverridesPopover: View {
                 LemonadeUi.Button(label: "New override",
                                   onClick: { onEdit(.new(OverrideEditorSheet.blankRule(seedHost: seedHost))) },
                                   leadingIcon: .plus, variant: .neutral, type: .subtle, size: .small)
-                LemonadeUi.Button(label: "New group", onClick: newGroup,
+                LemonadeUi.Button(label: "New group", onClick: { newGroup() },
                                   leadingIcon: .plus, variant: .neutral, type: .subtle, size: .small)
             }
 
@@ -458,8 +622,8 @@ struct OverridesPopover: View {
     }
 
     /// Why this rule can't run on the tab's current transport, using the same clamp as runtime.
-    private func blockedReason(for rule: OverrideRule) -> String? {
-        guard overrides.isActive(rule), overrides.masterEnabled else { return nil }
+    private func blockedReason(for rule: OverrideRule, active: Bool) -> String? {
+        guard active, overrides.masterEnabled else { return nil }
         // Nothing is running, so there is no transport to be incompatible with.
         guard session.hasRunningSource else { return nil }
         let compiled = CompiledRule(rule: rule, program: nil, regex: nil)
@@ -476,18 +640,20 @@ struct OverridesPopover: View {
 /// One rule. **No whole-row tap gesture**: the name/pattern block is its own button and the
 /// switch is a sibling, because a row-level `onTapGesture` fights the switch for the click.
 private struct OverrideRuleRow: View {
-    /// How far a rule in a group sits in from the group's row.
-    static let indent: CGFloat = 16
+    /// How far a row sits in for its depth. The indent stops growing after a few levels, so a
+    /// deep tree still fits in the popover.
+    static func indent(_ depth: Int) -> CGFloat { CGFloat(min(max(depth, 0), 4)) * 16 }
 
     let rule: OverrideRule
-    /// On, and so is its group.
+    /// On, and so are its group and every group above it.
     let active: Bool
-    let indented: Bool
+    /// 0 for a rule in no group, 1 for a rule in a top-level group.
+    let depth: Int
     let hitCount: Int
     let diagnostic: String?
     let blockedReason: String?
     let masterEnabled: Bool
-    let groups: [OverrideGroup]
+    let groupChoices: [OverrideGroupChoice]
     let onToggle: (Bool) -> Void
     let onEdit: () -> Void
     let onMoveUp: (() -> Void)?
@@ -547,7 +713,7 @@ private struct OverrideRuleRow: View {
 
             LemonadeUi.Switch(checked: rule.enabled, onCheckedChange: onToggle, enabled: masterEnabled)
         }
-        .padding(.leading, LemonadeTheme.spaces.spacing300 + (indented ? Self.indent : 0))
+        .padding(.leading, LemonadeTheme.spaces.spacing300 + Self.indent(depth))
         .padding(.trailing, LemonadeTheme.spaces.spacing300)
         .padding(.vertical, LemonadeTheme.spaces.spacing200)
         .opacity(active && masterEnabled ? 1 : 0.45)
@@ -557,13 +723,13 @@ private struct OverrideRuleRow: View {
             Button("Edit override…", action: onEdit)
             if let onMoveUp { Button("Move up", action: onMoveUp) }
             if let onMoveDown { Button("Move down", action: onMoveDown) }
-            if !groups.isEmpty {
+            if !groupChoices.isEmpty {
                 Menu("Move to group") {
-                    ForEach(groups) { group in
-                        Button(group.name.isEmpty ? "Untitled group" : group.name) { onMoveToGroup(group.id) }
-                            .disabled(group.id == rule.groupID)
+                    ForEach(groupChoices) { choice in
+                        Button(choice.title) { onMoveToGroup(choice.id) }
+                            .disabled(choice.id == rule.groupID)
                     }
-                    if indented {
+                    if depth > 0 {
                         Divider()
                         Button("No group") { onMoveToGroup(nil) }
                     }
@@ -572,6 +738,94 @@ private struct OverrideRuleRow: View {
             Divider()
             Button("Duplicate", action: onDuplicate)
             Button("Delete", role: .destructive, action: onDelete)
+        }
+    }
+}
+
+// MARK: - Visible rows
+
+/// One line of the list: a group, a rule, or the note in an open group with nothing in it.
+private enum OverrideListRow: Identifiable {
+    /// `position` is the group's place among the groups with its parent, of `siblings`.
+    case group(OverrideGrouping.Node, depth: Int, position: Int, siblings: Int)
+    /// `position` is the rule's place among its group's own rules, of `count`.
+    case rule(OverrideRule, depth: Int, position: Int, count: Int)
+    case empty(UUID, depth: Int)
+
+    var id: String {
+        switch self {
+        case .group(let node, _, _, _): "group-\(node.id)"
+        case .rule(let rule, _, _, _): "rule-\(rule.id)"
+        case .empty(let id, _): "empty-\(id)"
+        }
+    }
+
+    /// Where a drop on this row puts the item: into the group for a group row or an empty
+    /// group's note, into the rule's own group for a rule row, and nil (the top level) for a
+    /// rule in no group.
+    var dropParent: UUID? {
+        switch self {
+        case .group(let node, _, _, _): node.id
+        case .rule(let rule, let depth, _, _): depth == 0 ? nil : rule.groupID
+        case .empty(let id, _): id
+        }
+    }
+
+    /// The rows the list shows: each group, and when it is open, the groups inside it and then
+    /// its own rules, one level further in. The rules in no group come last.
+    static func rows(_ tree: OverrideGrouping.Tree, expanded: Set<UUID>) -> [OverrideListRow] {
+        var result: [OverrideListRow] = []
+        func add(_ nodes: [OverrideGrouping.Node], depth: Int) {
+            for (position, node) in nodes.enumerated() {
+                result.append(.group(node, depth: depth, position: position, siblings: nodes.count))
+                guard expanded.contains(node.id) else { continue }
+                if node.children.isEmpty && node.rules.isEmpty {
+                    result.append(.empty(node.id, depth: depth + 1))
+                }
+                add(node.children, depth: depth + 1)
+                for (index, rule) in node.rules.enumerated() {
+                    result.append(.rule(rule, depth: depth + 1, position: index, count: node.rules.count))
+                }
+            }
+        }
+        add(tree.nodes, depth: 0)
+        for (index, rule) in tree.loose.enumerated() {
+            result.append(.rule(rule, depth: 0, position: index, count: tree.loose.count))
+        }
+        return result
+    }
+}
+
+/// A group in a Move to group menu: its id, and its path as the title.
+private struct OverrideGroupChoice: Identifiable {
+    let id: UUID
+    let title: String
+}
+
+/// What a row puts on the pasteboard when it is dragged: plain text that names a rule or a group.
+private enum OverrideDragItem {
+    case rule(UUID)
+    case group(UUID)
+
+    private static let rulePrefix = "jaca-override-rule:"
+    private static let groupPrefix = "jaca-override-group:"
+
+    var text: String {
+        switch self {
+        case .rule(let id): Self.rulePrefix + id.uuidString
+        case .group(let id): Self.groupPrefix + id.uuidString
+        }
+    }
+
+    /// Nil for text that names no rule or group, such as text dragged in from another app.
+    init?(text: String) {
+        if text.hasPrefix(Self.rulePrefix), let id = UUID(uuidString: String(text.dropFirst(Self.rulePrefix.count))) {
+            self = .rule(id)
+        } else if text.hasPrefix(Self.groupPrefix),
+                  let id = UUID(uuidString: String(text.dropFirst(Self.groupPrefix.count))) {
+            self = .group(id)
+        } else {
+            return nil
         }
     }
 }

@@ -90,7 +90,7 @@ final class OverridesModel {
     private func watchDaemon() {
         // First frame from disk (read-only); the daemon's retained state follows.
         var initial = OverridesState()
-        initial.groups = OverrideRuleStore.loadGroups()
+        initial.groups = OverrideGrouping.normalizedGroups(OverrideRuleStore.loadGroups())
         initial.rules = OverrideGrouping.normalized(OverrideRuleStore.load(), groups: initial.groups)
         initial.masterEnabled = FeatureFlags.overridesMasterEnabled
         apply(initial)
@@ -174,7 +174,7 @@ final class OverridesModel {
             local(OverridesEngine())
             // The daemon re-reads the file on its next mutation; this mirror re-reads it now.
             var state = OverridesState()
-            state.groups = OverrideRuleStore.loadGroups()
+            state.groups = OverrideGrouping.normalizedGroups(OverrideRuleStore.loadGroups())
             state.rules = OverrideGrouping.normalized(OverrideRuleStore.load(), groups: state.groups)
             state.masterEnabled = FeatureFlags.overridesMasterEnabled
             self.apply(state)
@@ -235,12 +235,12 @@ final class OverridesModel {
 
     // MARK: - Groups
 
-    /// Adds a group at the end of the list, or saves a rename or its switch.
+    /// Adds a group at the end of its parent's groups, or saves a rename or its switch.
     func saveGroup(_ group: OverrideGroup) {
         send("overrides.saveGroup", OverridesArea.GroupParams(group: group)) { $0.saveGroup(group) }
     }
 
-    /// Deletes a group. Its rules stay, in no group.
+    /// Deletes a group, the groups inside it, and all their rules.
     func removeGroup(_ id: UUID) {
         send("overrides.removeGroup", OverridesArea.IDParams(id: id)) { $0.removeGroup(id) }
     }
@@ -255,6 +255,14 @@ final class OverridesModel {
         send("overrides.moveGroup", OverridesArea.MoveParams(id: id, offset: offset)) { $0.moveGroup(id, by: offset) }
     }
 
+    /// Puts a group at the end of another group, or (nil) at the top level.
+    func setGroupParent(_ parent: UUID?, for id: UUID) {
+        guard OverrideGrouping.canMove(id, into: parent, groups: groups) else { return }
+        send("overrides.setGroupParent", OverridesArea.SetParentParams(id: id, parent: parent)) {
+            $0.setGroupParent(parent, for: id)
+        }
+    }
+
     /// Puts a rule at the end of a group, or (nil) in no group.
     func setGroup(_ groupID: UUID?, for id: UUID) {
         send("overrides.setGroup", OverridesArea.SetGroupParams(id: id, group: groupID)) { $0.setGroup(groupID, for: id) }
@@ -262,13 +270,17 @@ final class OverridesModel {
 
     // MARK: - Derived state the UI renders
 
-    /// The groups and their rules, then the rules in no group: what the list shows.
-    var sections: [OverrideGrouping.Section] { OverrideGrouping.sections(rules, groups: groups) }
+    /// The groups as a tree with their rules, then the rules in no group: what the list shows.
+    var tree: OverrideGrouping.Tree { OverrideGrouping.tree(rules, groups: groups) }
 
-    /// Whether the rule applies, master switch aside: it is on, and so is its group.
+    /// Whether the rule applies, master switch aside: it is on, and so are its group and every
+    /// group above it.
     func isActive(_ rule: OverrideRule) -> Bool { OverrideGrouping.isActive(rule, groups: groups) }
 
-    var enabledCount: Int { rules.filter(isActive).count }
+    var enabledCount: Int {
+        let active = OverrideGrouping.activeGroupIDs(groups)
+        return rules.filter { OverrideGrouping.isActive($0, groups: groups, activeGroups: active) }.count
+    }
 
     func hitCount(for id: UUID) -> Int { hitCounts[id] ?? 0 }
 
