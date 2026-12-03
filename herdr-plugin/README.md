@@ -5,7 +5,9 @@ The plugin holds no state of its own. Every pane and action is a client of `jaca
 daemon, over `~/.jaca/jacad.sock`. The Jaca app and these panes read the same daemon, so they
 show the same data. For the daemon, see [docs/daemon-plan.md](../docs/daemon-plan.md).
 
-Status: experimental. The plugin uses only the Go standard library.
+Status: experimental. The plugin is written in Rust. It depends on these crates: `serde` and
+`serde_json` (JSON), `regex` and `regex-syntax` (patterns), `chrono` (local time), `base64`,
+`crossbeam-channel` and `signal-hook`.
 
 <p align="center"><img src="docs/images/network-pane.png" alt="The Jaca network pane in Herdr: the requests of an Android app, with a POST request selected and its JSON response open beside the list" width="100%"></p>
 
@@ -25,7 +27,7 @@ Status: experimental. The plugin uses only the Go standard library.
 |---|---|
 | macOS | The plugin declares `platforms = ["macos"]`. |
 | Herdr | 0.9.0 or newer, with its server running (`herdr status`). |
-| Go | 1.24 or newer (`brew install go`). |
+| Rust | 1.88 or newer (`brew install rust`). |
 | Jaca | A `Jaca.app` that ships `jacad` (`Jaca.app/Contents/MacOS/jacad`). Builds from `main` ship it. |
 
 ## Quick start
@@ -43,7 +45,7 @@ Do these steps from the repo root. For the full path, updates and uninstall, rea
 
    ```bash
    cd herdr-plugin
-   go build -o bin/jaca-herdr ./cmd/jaca-herdr
+   cargo build --release --locked --target-dir target && mkdir -p bin && cp target/release/jaca-herdr bin/jaca-herdr
    herdr plugin link "$PWD"
    ```
 
@@ -229,12 +231,24 @@ click in this pane. That menu's "Send right-clicks to pane" item turns it back.
 
 ## Network
 
-The `network` pane is the app's network tab, with response overrides (the app's "Agent HTTPS
-debugging"). It uses jacad's `network.*` and `overrides.*` methods. It captures one of:
+The `network` pane is the app's network tab, with response overrides. It uses jacad's
+`network.*` and `overrides.*` methods. How it captures depends on the app's network inspection
+mode, which jacad owns (`network.mode`, `network.setMode`):
+
+- Agent HTTPS debugging: the in-process agent captures one app.
+- MITM HTTPS debugging: the device proxy captures every app on an Android device or an iOS
+  Simulator through Jaca's proxy on the Mac.
+
+The device picker's network option is `Inspect Network (Agent HTTP)` or
+`Inspect Network (MITM HTTP)`, for the mode it reads with one `network.mode` call when it opens.
+The pane captures one of:
 
 - **An app, with the in-process agent.** Choose "Inspect Network (Agent HTTP)" in the device
   picker (Android and iOS Simulator). `a` (or the app button) lists the installed apps. Choosing
   one starts the capture. On the iOS Simulator, a start relaunches the app.
+- **Every app, with the device proxy.** Choose "Inspect Network (MITM HTTP)" in the device
+  picker (Android with adb, and iOS Simulator). ` Device proxy ` starts the capture at once, with
+  no app. The toolbar's mode reads `proxy`.
 - **A Chrome window on this Mac.** Choose "This Mac", then "Inspect Network (Chrome)". The
   capture starts at once. jacad opens a separate Chrome window with its own profile, sends its
   traffic through a proxy on 127.0.0.1 and applies the overrides to it. There is no app to
@@ -246,6 +260,8 @@ debugging"). It uses jacad's `network.*` and `overrides.*` methods. It captures 
 |---|---|
 | `p` or `space` | Start or stop the capture. |
 | `a` | List the installed apps to choose one (agent capture). |
+| `M` | Open a menu of the two network inspection modes, on the current one. |
+| `I` | Install Jaca's certificate on the device (device proxy capture). |
 | `b` | Open the Chrome window again after it was closed (This Mac). Same as the `Open Chrome` button. |
 | `R` | Relaunch the app and attach the agent again. Same as the attach banner's button. |
 | `j` `k` or `↑` `↓` | Select a request. |
@@ -279,6 +295,25 @@ Simulator, in Agent HTTPS debugging, a switch beside it turns on the app's
 `Re-attach to iOS Simulator apps automatically` setting. The pane writes it with `defaults`, and
 jacad reads it each time it decides. With it on, jacad relaunches the app without asking. It is
 off by default, as in the app, because a relaunch loses the user's place in their app.
+
+**Mode.** `M` opens a menu of the two modes. Choosing the other one calls `network.setMode`,
+which stops the captures that the new mode does not offer. The pane then shows the chooser
+again. The pane reads the mode when it opens and follows the `network.mode` topic, so a switch
+made in the app or in another pane shows here too.
+
+**Chooser.** A stopped capture with nothing chosen shows a row for each source that the mode
+offers (the state's `offeredSourceIDs`): ` Inspect app ` for the agent, which opens the app
+list, and ` Device proxy `, which starts at once. `↑` `↓` move between rows, and `Enter` or a
+click chooses. A jacad that does not send the offered sources has the agent row alone.
+
+**Certificate banner.** While the device proxy needs Jaca's certificate on the device and it is
+not there yet (`proxyNeedsSetup` and not `caReady`), a banner the width of the pane says so.
+`I` calls `network.installCA`. jacad installs the certificate into the system store of a rooted
+Android device, copies it to Download for the user to install on other Android devices, and
+adds it to an iOS Simulator's keychain. The banner shows the result. After a simulator install,
+`B` calls `network.rebootSimulator`, so the simulator's apps trust the certificate. `x`
+dismisses the banner (`network.clearProxyNeedsSetup`). `I` also works on any device proxy
+capture without the banner.
 
 ### Request detail
 
@@ -335,6 +370,8 @@ In the menu, `↑` `↓` or `j` `k` move, `Enter` runs the item and `Esc` closes
 | `N` | New group, then rename it. Same as the New group button. |
 | `r` | Rename the group. `Enter` saves, `Esc` cancels. |
 | `m` | Pause or resume all overrides. |
+| `i` | Import overrides from a file picked in the macOS open dialog. The file's groups and rules are added as copies, next to the ones already there. Each imported rule starts off. In a group's popup, they go in that group. In the list, same as the Import button. |
+| `e` | Export the overrides to a file picked in the macOS save dialog. In a group's popup, export that group with the groups in it (the Export group button). Same as the Export button. |
 | `L` | Show Jaca's log (`~/.jaca/logs/jaca.log`) in Finder. |
 | `Esc`, `q` or `o` | Close the list. |
 
@@ -342,15 +379,18 @@ The groups show with a jacad that supports them. Groups nest like directories. E
 group is one row above the rules in no group. A group row shows how many rules it holds, and how
 many groups when it holds any. A click on a group's name opens the group's popup. A right click
 on a row shows its actions as a menu. A rule is active only when it, its group and every group
-above it are on. Otherwise it is dimmed and does not match.
+above it are on. Otherwise it is dimmed and does not match. A rule shows `shadowed` when an
+earlier active rule matches every request it matches, so it never applies. Move it up (`K`) or
+turn the other rule off.
 
 **A group's popup.** The popup has the group's path as its title (`Checkout / Cards`). It has the
 group's switch (`m`), the groups in it as rows, then its rules, with the same keys as the list
 (`K` `J` move a rule inside the group). `Enter` on a group row opens that group's popup over this
 one. The New override (makes a rule in the group), New group (`N`, makes a group in it), Rename
-group (`r`) and Delete group buttons act on the open group. `Esc` goes back one popup, to the
-group it is in or to the list. `q` or `o` closes the overrides. When a group in the open stack is
-deleted elsewhere, the popups go back to the deepest group that still exists.
+group (`r`), Delete group and Export group (`e`) buttons act on the open group. `i` imports a file
+into it. `Esc` goes back one popup, to the group it is in or to the list. `q` or `o` closes the
+overrides. When a group in the open stack is deleted elsewhere, the popups go back to the deepest
+group that still exists.
 
 ### Rule editor
 
@@ -411,10 +451,12 @@ undoes a closed tab. `⌘C` still copies a Ghostty selection when there is one.
 - The JSON tree view. Bodies show as pretty-printed text.
 - The example rows and the shadow count of the match preview.
 - Find in the body editor.
-- The device proxy section.
-- Companion and proxy capture.
-- The app's regex engine. Patterns use Go's engine here, so lookaround and backreferences do not
-  compile, though they run in the app and in jacad.
+- The app's device proxy section.
+- The guided certificate install for a phone without root. The pane copies the certificate to
+  Download and says where to install it.
+- Companion capture.
+- The app's regex engine. Patterns use Go's RE2 syntax here (`src/go_regex.rs`), so lookaround and
+  backreferences do not compile, though they run in the app and in jacad.
 
 </details>
 
@@ -732,7 +774,7 @@ Herdr does not pass its theme to plugins, so the panes find it the way Herdr doe
 - A pane reads the config when it starts, so a theme change shows in panes opened after it.
 - `auto_switch` and `[theme.custom.light]` / `[theme.custom.dark]` are not applied.
 
-The built-in palettes are in `cmd/jaca-herdr/herdrthemes.go`, taken from Herdr v0.9.1's
+The built-in palettes are in `src/herdrthemes.rs`, taken from Herdr v0.9.1's
 `src/app/state.rs`. The repo has no generator script for this file. When Herdr adds or changes
 a theme, update the table from Herdr's source.
 
@@ -756,9 +798,10 @@ More help:
 
 ```bash
 cd herdr-plugin
-go vet ./...
-go test ./...
-go build -o bin/jaca-herdr ./cmd/jaca-herdr
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build --release --locked --target-dir target && mkdir -p bin && cp target/release/jaca-herdr bin/jaca-herdr
 ```
 
 - Run a pane against a development daemon without touching the real one:
@@ -769,11 +812,11 @@ go build -o bin/jaca-herdr ./cmd/jaca-herdr
   ```
 
 - `jaca-herdr` with no arguments prints the usage: `ensure`, `pane <id>` and `action <id>`.
-- The protocol is newline-delimited JSON-RPC 2.0 on the socket. `protocolVersion` in
-  `cmd/jaca-herdr/rpc.go` must match `DaemonProtocol.version` in
+- The protocol is newline-delimited JSON-RPC 2.0 on the socket. `PROTOCOL_VERSION` in
+  `src/rpc.rs` must match `DaemonProtocol.version` in
   `Sources/Core/Daemon/DaemonProtocol.swift`.
 - Each screen has a test that draws it at many pane sizes and checks that it fits (for example
-  `TestLogViewerRowsFitThePane`). Add one for a new layout.
+  `log_viewer_rows_fit_the_pane`). Add one for a new layout.
 
 <details>
 <summary>Where the text in the panes comes from</summary>
@@ -788,7 +831,7 @@ toasts. The exceptions below have no app copy. They are placeholders that need s
   `Quit`.
 - The client's own error lines: `<method>: no reply from jacad after <time>`,
   `jacad closed the connection`, and the lines it writes when Herdr or jacad returns something
-  it cannot read (`herdr tab create: no pane_id`, and the decode errors in `cloudwire.go`).
+  it cannot read (`herdr tab create: no pane_id`, and the decode errors in `src/cloudwire.rs`).
 - The ` esc close ` and ` esc back ` buttons stand where the app's sheets have `Cancel`.
 
 **Logs**
@@ -806,6 +849,13 @@ toasts. The exceptions below have no app copy. They are placeholders that need s
   label after it is the app's.
 - The switch beside it uses the app's Settings title for the same setting,
   `Re-attach to iOS Simulator apps automatically`.
+- The `M` menu uses the app's Settings titles, `Agent HTTPS debugging` and
+  `MITM HTTPS debugging`. `inspection mode` (the `?` popup's label for `M`), ` Device proxy `,
+  the certificate banner's prompt and its `installed` and `needsUser` results, and
+  `Inspect Network (MITM HTTP)` are specified copy.
+- The banner's texts while an install or a reboot runs, the simulator result that offers
+  `B reboot`, and the result after a reboot are proposals that wait for sign-off
+  (`// COPY-PENDING` in `src/netmode.rs`).
 
 **Database**
 

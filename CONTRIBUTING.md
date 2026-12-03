@@ -50,7 +50,7 @@ locks and make `xcodebuild` stop responding.
 |---|---|
 | Android agent (`agent/`) | Android SDK at `~/Library/Android/sdk` (or `$ANDROID_HOME`), NDK 27.2.12479018, CMake 3.22.1, platform `android-36`, build-tools (for `d8`), Kotlin from Homebrew (`brew install kotlin`, read from `/opt/homebrew/opt/kotlin`), a JDK that supports `javac --release 11`. |
 | Companion app (`mobile/`) | JDK 17, Android SDK, NDK 27.2.12479018, CMake 3.22.1. A newer JDK can fail the Gradle build. |
-| Herdr plugin (`herdr-plugin/`) | Go 1.24 or later. Herdr 0.9.0 or later to run it. |
+| Herdr plugin (`herdr-plugin/`) | A Rust toolchain, 1.88 or later (edition 2024), with `rustfmt` and `clippy`. Herdr 0.9.0 or later to run it. |
 | gRPC stubs (`proto/`) | `brew install protobuf swift-protobuf`, plus the grpc-swift 1.27.5 `protoc-gen-grpc-swift` plugin. See `scripts/proto-gen.sh`. |
 | Runtime features | `adb` (Android), `idevicesyslog` (fallback for physical iOS logs), `gcloud` (Cloud Logging), `claude` (Ask Claude, Open in Herdr), `herdr` (Open in Herdr), Google Chrome (This Mac capture). Install a tool only for the feature that uses it. |
 
@@ -207,21 +207,21 @@ To add a top-level area, read one area end to end first (Projects or Xcode). The
   [docs/daemon-plan.md](docs/daemon-plan.md).
 - If you change the agent route frame, change all three sides and
   [docs/agent-http-contract.md](docs/agent-http-contract.md).
-- Keep `protocolVersion` in `herdr-plugin/cmd/jaca-herdr/rpc.go` equal to `DaemonProtocol.version`
+- Keep `PROTOCOL_VERSION` in `herdr-plugin/src/rpc.rs` equal to `DaemonProtocol.version`
   in `Sources/Core/Daemon/DaemonProtocol.swift`.
 
 ## Component workflows
 
 ### Herdr plugin
 
-The plugin is a Go module with no dependencies. Run these checks in `herdr-plugin/` before you
-send a change. CI runs the same checks.
+The plugin is a Rust crate. Run these checks in `herdr-plugin/` before you send a change. CI runs
+the same checks.
 
 ```bash
 cd herdr-plugin
-test -z "$(gofmt -l .)"
-go vet ./...
-go test ./...
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
 ```
 
 [herdr-plugin/README.md](herdr-plugin/README.md) and [herdr-plugin/INSTALL.md](herdr-plugin/INSTALL.md)

@@ -17,7 +17,7 @@ For the plugin's status, panes and keys, read [README.md](README.md). For the da
 | Need | Notes |
 |---|---|
 | Jaca build tools | Xcode, `xcodegen` and the rest of what Jaca needs to build. See the repo [README.md](../README.md). |
-| Go | 1.24 or newer (`brew install go`). |
+| Rust | 1.88 or newer (`brew install rust`). |
 | Herdr | 0.9.0 or newer, with its server running (`herdr status`). |
 
 ## Install
@@ -83,7 +83,7 @@ debugging". With "HTTPS debugging", network capture stays in the app.
 
 ```bash
 cd herdr-plugin
-go build -o bin/jaca-herdr ./cmd/jaca-herdr
+cargo build --release --locked --target-dir target && mkdir -p bin && cp target/release/jaca-herdr bin/jaca-herdr
 herdr plugin link "$PWD"
 herdr plugin list
 ```
@@ -128,7 +128,7 @@ From the repo root:
 ```bash
 git pull
 ./scripts/all.sh --install --no-agent
-cd herdr-plugin && go build -o bin/jaca-herdr ./cmd/jaca-herdr
+cd herdr-plugin && cargo build --release --locked --target-dir target && mkdir -p bin && cp target/release/jaca-herdr bin/jaca-herdr
 /Applications/Jaca.app/Contents/MacOS/jacad stop   # the next pane or app start runs the new one
 ```
 
@@ -161,7 +161,7 @@ report a protocol mismatch, run `jacad stop`.
    defaults delete dev.srsouza.Jaca daemonAreas
    ```
 
-4. Optional: delete the build output with `rm -rf herdr-plugin/bin`.
+4. Optional: delete the build output with `rm -rf herdr-plugin/bin herdr-plugin/target`.
 
 ## Troubleshooting
 

@@ -8,7 +8,7 @@ description = "Jaca areas (devices and logs, Gradle daemons, Xcode DerivedData, 
 platforms = ["macos"]
 
 [[build]]
-command = ["go", "build", "-o", "bin/jaca-herdr", "./cmd/jaca-herdr"]
+command = ["sh", "-c", "cargo build --release --locked --target-dir target && mkdir -p bin && cp target/release/jaca-herdr bin/jaca-herdr"]
 
 # Make sure jacad is running (starts it if needed) when the Herdr server starts.
 [[startup]]

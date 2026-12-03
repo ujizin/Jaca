@@ -25,9 +25,10 @@ indent_size = 4
 indent_style = space
 indent_size = 2
 
-# Go: tabs, as gofmt writes them.
-[{*.go,go.mod}]
-indent_style = tab
+# Rust: 4 spaces, as rustfmt writes them.
+[*.rs]
+indent_style = space
+indent_size = 4
 
 # Shell scripts, YAML, TOML, protobuf and JSON: 2 spaces.
 [*.{sh,yml,yaml,toml,proto,json}]
