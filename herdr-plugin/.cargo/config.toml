@@ -1,0 +1,4 @@
+# The tests replace process-wide state (the terminal size, the key repeat timing, the clipboard
+# and other seams), as the Go tests did. Run them one at a time.
+[env]
+RUST_TEST_THREADS = "1"

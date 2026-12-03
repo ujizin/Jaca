@@ -68,6 +68,8 @@ creates its captures. `Jaca.app/Contents/MacOS/jacad` is also the CLI:
   of showing an error state. Both need copy from a ticket before they get UI.
 - **Herdr TUI: Go, standard library only.** Rust isn't installed here; Go is. `stty` and ANSI
   escapes cover a prototype without fetching modules.
+- **2026-12-02: the Herdr plugin is Rust.** The Go plugin was ported to Rust one to one: the same
+  behavior, strings and tests. The crate is in `herdr-plugin/` and builds with `cargo`.
 - **Request ordering.** Requests on one connection run one at a time, in arrival order, so a
   client can pipeline "open" then "select". Slow read-only methods (`du` listings, gcloud calls,
   SQL, body and range fetches) are registered `concurrent: true` and run alongside.

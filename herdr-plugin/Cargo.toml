@@ -1,0 +1,24 @@
+[package]
+name = "jaca-herdr"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Jaca's Herdr plugin: Jaca areas as Herdr panes, served by the jacad daemon"
+
+[[bin]]
+name = "jaca-herdr"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+crossbeam-channel = "0.5"
+regex = "1"
+regex-syntax = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
+signal-hook = "0.3"
+
+[profile.release]
+codegen-units = 1
+lto = true

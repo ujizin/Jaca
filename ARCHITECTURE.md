@@ -9,7 +9,7 @@ This page shows the parts of Jaca, how they talk, and where the code and the dat
 | Jaca (GUI app) | The SwiftUI macOS app. It runs in the menu bar and opens a window. | `Sources/App`, `Sources/Model`, `Sources/Features`, `Sources/Core` | `project.yml` target `Jaca` |
 | `jacad` (daemon) | A background process. It serves the Core engines over JSON-RPC on a Unix socket. It is embedded at `Jaca.app/Contents/MacOS/jacad`. | `Sources/Core`, `Sources/Daemon/main.swift` | target `jacad` |
 | `jaca` (CLI) | The same `jacad` binary, run through a symlink named `jaca`. It reads logs and captured requests, and manages response overrides. | `Sources/Core/CLI` | `scripts/install-cli.sh` makes the link |
-| `jaca-herdr` (Herdr plugin) | A Go program that shows Jaca areas as Herdr panes. It is a `jacad` client. | [`herdr-plugin/`](herdr-plugin/README.md) | `go build` |
+| `jaca-herdr` (Herdr plugin) | A Rust program that shows Jaca areas as Herdr panes. It is a `jacad` client. | [`herdr-plugin/`](herdr-plugin/README.md) | `cargo build` |
 | Android agent | An in-process agent that Jaca attaches to a debuggable Android app (JVMTI `.so` and two dex files). | [`agent/`](agent/README.md) `native`, `java`, `kotlin`, `okhttp`, `okhttp-stubs` | `agent/build.sh`, `agent/build-dex.sh` (`scripts/build.sh` runs them) |
 | iOS Simulator agent | `JacaNetAgent.dylib`, injected into a simulator app at launch. | [`agent/iOS`](agent/README.md#ios-simulator-agent) | a post-build phase of target `Jaca` |
 | Companion app | An Android app that captures whole-device traffic with a `VpnService` and streams it to the Mac. | [`mobile/`](mobile/README.md) | `scripts/build-mobile.sh` |
@@ -61,7 +61,7 @@ Jaca/
 │                      okhttp/, okhttp-stubs/) and iOS Simulator (iOS/)
 ├── mobile/            Android companion app (Compose Multiplatform)
 ├── proto/             gRPC contract between the Mac and the companion app
-├── herdr-plugin/      Herdr plugin (Go), a client of jacad
+├── herdr-plugin/      Herdr plugin (Rust), a client of jacad
 ├── docs/              Design docs and plans
 ├── scripts/           Build, run, install and diagnostic scripts
 ├── Tests/             XCTest unit and live tests (Tests/ObjC tests the iOS agent)
